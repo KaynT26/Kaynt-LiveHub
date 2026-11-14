@@ -65,5 +65,29 @@ class BlockUserTests(unittest.IsolatedAsyncioTestCase):
         session.assert_called_once_with()
 
 
+class UnblockUserTests(unittest.IsolatedAsyncioTestCase):
+    @patch("moderation.store.effective_session", return_value={"sid": "sid", "idc": "alisg"})
+    async def test_posts_form_to_unblock_endpoint(self, session: object) -> None:
+        client = FakeClient(FakeResponse(200, {"status_code": 0}))
+        with patch("moderation.httpx.AsyncClient", return_value=client):
+            await moderation.unblock_user("connected-room-id", "event-user-id")
+        session.assert_called_once_with()
+
+        url, kwargs = client.request
+        self.assertEqual(url, "https://webcast.tiktok.com/webcast/room/unkick/user/")
+        self.assertEqual(kwargs["params"], {"aid": "1988"})
+        self.assertEqual(kwargs["cookies"], {"sessionid": "sid", "store-idc": "alisg"})
+        self.assertEqual(kwargs["data"], {"room_id": "connected-room-id", "kick_uid": "event-user-id"})
+        self.assertNotIn("json", kwargs)
+
+    @patch("moderation.store.effective_session", return_value={"sid": "sid", "idc": "alisg"})
+    async def test_reports_unblock_permission_error_even_with_http_200(self, session: object) -> None:
+        client = FakeClient(FakeResponse(200, {"status_code": 4, "status_msg": "no permission"}))
+        with patch("moderation.httpx.AsyncClient", return_value=client):
+            with self.assertRaisesRegex(moderation.ModError, "no permission"):
+                await moderation.unblock_user("connected-room-id", "event-user-id")
+        session.assert_called_once_with()
+
+
 if __name__ == "__main__":
     unittest.main()

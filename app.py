@@ -28,7 +28,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ENV_FILE = os.path.join(BASE_DIR, ".env")
 RELOADABLE_KEYS = ("TIKTOK_SESSIONID", "TIKTOK_TARGET_IDC", "TIKTOK_SESSION_MODE",
                    "WHITELIST_AUTHENTICATED_SESSION_ID_HOST", "SIGN_API_KEY", "SIGN_API_URL",
-                   "ACCESS_PASSWORD", "TIKTOK_PROXY")
+                   "ACCESS_PASSWORD", "TIKTOK_PROXY", "KAYNT_API_URL", "KAYNT_KEY",
+                   "KAYNT_DEVICE_ID")
 load_dotenv(ENV_FILE)  # đọc .env trước khi import live_manager (MAX_ROOMS, SIGN_API_KEY, sessionid…)
 
 import store  # noqa: E402
@@ -174,6 +175,66 @@ def _body() -> dict:
     return request.get_json(silent=True) or {}
 
 
+class KayntApiError(RuntimeError):
+    def __init__(self, message: str, status_code: int = 502):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+_country_locks = {}
+_country_locks_guard = threading.Lock()
+
+
+def _kaynt_post(path: str, payload: dict) -> dict:
+    key = os.environ.get("KAYNT_KEY", "").strip()
+    if not key:
+        raise KayntApiError("Chưa cấu hình KAYNT_KEY trên máy chạy LiveHub.", 503)
+    base_url = os.environ.get("KAYNT_API_URL", "https://api.kaynt.cloud").strip().rstrip("/")
+    headers = {"x-api-key": key}
+    device_id = os.environ.get("KAYNT_DEVICE_ID", "").strip()
+    if device_id:
+        headers["X-Device-Id"] = device_id
+    try:
+        response = httpx.post(f"{base_url}/{path.lstrip('/')}", json=payload, headers=headers, timeout=10.0)
+    except httpx.RequestError as ex:
+        raise KayntApiError("Không thể kết nối API Kaynt.") from ex
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+    if response.is_error or (isinstance(data, dict) and data.get("success") is False):
+        message = data.get("message") or data.get("error") if isinstance(data, dict) else ""
+        status = response.status_code if response.is_error else 502
+        raise KayntApiError(str(message or f"API Kaynt trả HTTP {response.status_code}."), status)
+    if not isinstance(data, dict):
+        raise KayntApiError("API Kaynt trả dữ liệu không hợp lệ.")
+    return data
+
+
+def _kaynt_user_basic(unique_id: str) -> dict:
+    try:
+        return _kaynt_post("/api/user-basic", {"unique_id": unique_id})
+    except KayntApiError as ex:
+        if ex.status_code != 404:
+            raise
+        return _kaynt_post("/api/joinwatch/user-basic", {"unique_id": unique_id})
+
+
+def _kaynt_check_user(unique_id: str, include_profile: bool = True) -> dict:
+    try:
+        return _kaynt_post("/api/check-user/api-key", {
+            "unique_id": unique_id,
+            "include_profile": include_profile,
+        })
+    except KayntApiError as ex:
+        if ex.status_code != 404:
+            raise
+        return _kaynt_post("/api/special-user-check/api-key", {
+            "unique_id": unique_id,
+            "include_profile": include_profile,
+        })
+
+
 def _choice(b: dict) -> str:
     c = str(b.get("choice") or "auto").lower()
     return c if c in ("auto", "resume", "new") else "auto"
@@ -278,6 +339,26 @@ def api_block_user(uid: str):
     return jsonify({"ok": True, "blocked_users": store.get().get("blocked_users", {})})
 
 
+@app.post("/api/rooms/<uid>/unblock-user")
+def api_unblock_user(uid: str):
+    if not _block_allowed():
+        return jsonify({"ok": False, "error": "Chỉ máy chạy app (hoặc máy WiFi khi đã đặt mật khẩu) được quản trị phòng"}), 403
+    user_id = str(_body().get("user_id") or "").strip()
+    if not user_id.isdigit():
+        return jsonify({"ok": False, "error": "Thiếu user_id"}), 400
+    try:
+        room_info = hub.room_ids(uid)
+        room_id = room_info["room_id"]
+        if not room_id:
+            raise moderation.ModError("Phòng chưa kết nối – chưa có room_id")
+        hub._call(moderation.unblock_user(room_id, user_id), 30)
+        store.record_unblock(user_id, uid)
+    except Exception as ex:
+        app.logger.warning("Không thể gỡ chặn user %s trong phòng @%s: %s", user_id, uid, ex)
+        return _err(ex)
+    return jsonify({"ok": True, "blocked_users": store.get().get("blocked_users", {})})
+
+
 def _special_public() -> dict:
     cfg = store.get()
     return {
@@ -285,6 +366,88 @@ def _special_public() -> dict:
         "trusted_users": cfg.get("trusted_users", []),
         "blocked_users": cfg.get("blocked_users", {}),
     }
+
+
+@app.get("/api/user-history")
+def api_user_history_list():
+    query = request.args.get("q", "")
+    try:
+        offset = max(0, int(request.args.get("offset", "0")))
+        limit = min(200, max(1, int(request.args.get("limit", "100"))))
+    except ValueError:
+        return jsonify({"ok": False, "error": "Phân trang không hợp lệ"}), 400
+    users, total = store.search_user_history(query, offset, limit)
+    return jsonify({"ok": True, "users": users, "total": total, "offset": offset, "limit": limit})
+
+
+@app.get("/api/user-history/<user_id>")
+def api_user_history_get(user_id: str):
+    user = store.user_history(user_id)
+    if user is None:
+        return jsonify({"ok": False, "error": "Chưa lưu user này vào lịch sử"}), 404
+    return jsonify({"ok": True, "user": user})
+
+
+@app.post("/api/user-history/<user_id>/country")
+def api_user_history_country(user_id: str):
+    body = _body()
+    unique_id = str(body.get("unique_id") or "").strip().lstrip("@")[:80]
+    nickname = str(body.get("nickname") or "").strip()[:80]
+    if unique_id:
+        store.record_seen_user({"id": user_id, "unique_id": unique_id, "nickname": nickname})
+
+    with _country_locks_guard:
+        lock = _country_locks.setdefault(user_id, threading.Lock())
+    with lock:
+        current = store.user_history(user_id)
+        if current is None:
+            return jsonify({"ok": False, "error": "Thiếu thông tin unique_id của user"}), 400
+        if current.get("country") and not body.get("force"):
+            return jsonify({"ok": True, "user": current, "cached": True})
+        unique_id = unique_id or str(current.get("unique_id") or "")
+        if not unique_id:
+            return jsonify({"ok": False, "error": "Thiếu unique_id của user"}), 400
+        try:
+            result = _kaynt_user_basic(unique_id)
+        except KayntApiError as ex:
+            store.update_seen_user(user_id, {"country_error": str(ex)})
+            return jsonify({"ok": False, "error": str(ex)}), ex.status_code
+        profile = result.get("profile") if isinstance(result.get("profile"), dict) else {}
+        saved = store.update_seen_user(user_id, {
+            "unique_id": profile.get("unique_id") or unique_id,
+            "nickname": profile.get("nickname") or nickname or current.get("nickname") or "",
+            "country": profile.get("country") or "",
+            "country_checked_at": time.time(),
+            "country_error": "",
+        })
+        return jsonify({"ok": True, "user": saved, "cached": False})
+
+
+@app.post("/api/user-history/<user_id>/check")
+def api_user_history_check(user_id: str):
+    body = _body()
+    user = store.user_history(user_id)
+    unique_id = str(body.get("unique_id") or (user or {}).get("unique_id") or "").strip().lstrip("@")
+    if not unique_id:
+        return jsonify({"ok": False, "error": "Thiếu unique_id của user"}), 400
+    if user is None:
+        store.record_seen_user({"id": user_id, "unique_id": unique_id, "nickname": body.get("nickname") or ""})
+    else:
+        store.update_seen_user(user_id, {"unique_id": unique_id})
+    try:
+        result = _kaynt_check_user(unique_id, include_profile=not bool((user or {}).get("country")))
+    except KayntApiError as ex:
+        return jsonify({"ok": False, "error": str(ex)}), ex.status_code
+    profile = result.get("profile") if isinstance(result.get("profile"), dict) else {}
+    if profile.get("country"):
+        store.update_seen_user(user_id, {
+            "unique_id": profile.get("unique_id") or unique_id,
+            "nickname": profile.get("nickname") or (user or {}).get("nickname") or body.get("nickname") or "",
+            "country": profile["country"],
+            "country_checked_at": time.time(),
+            "country_error": "",
+        })
+    return jsonify({"ok": True, "check": result})
 
 
 @app.get("/api/special-mode")
@@ -348,6 +511,33 @@ def api_special_block_user():
             statuses.append({"room": uid, "ok": True})
         except Exception as ex:
             app.logger.warning("Không thể chặn user %s trong phòng @%s: %s", user_id, uid, ex)
+            statuses.append({"room": uid, "ok": False, "error": str(ex)})
+    return jsonify({"ok": True, "statuses": statuses, **_special_public()})
+
+
+@app.post("/api/special-mode/unblock-user")
+def api_special_unblock_user():
+    if not _block_allowed():
+        return jsonify({"ok": False, "error": "Chỉ máy chạy app (hoặc máy WiFi khi đã đặt mật khẩu) được quản trị phòng"}), 403
+    user_id = str(_body().get("user_id") or "").strip()
+    if not user_id.isdigit():
+        return jsonify({"ok": False, "error": "Thiếu user_id"}), 400
+
+    selected = store.get().get("special_rooms", [])
+    if not selected:
+        return jsonify({"ok": False, "error": "Chưa chọn room nào trong Chế độ Đặc biệt"}), 400
+    statuses = []
+    for uid in selected:
+        try:
+            room_info = hub.room_ids(uid)
+            room_id = room_info["room_id"]
+            if not room_id:
+                raise moderation.ModError("Phòng chưa kết nối hoặc chưa có room_id")
+            hub._call(moderation.unblock_user(room_id, user_id), 30)
+            store.record_unblock(user_id, uid)
+            statuses.append({"room": uid, "ok": True})
+        except Exception as ex:
+            app.logger.warning("Không thể gỡ chặn user %s trong phòng @%s: %s", user_id, uid, ex)
             statuses.append({"room": uid, "ok": False, "error": str(ex)})
     return jsonify({"ok": True, "statuses": statuses, **_special_public()})
 

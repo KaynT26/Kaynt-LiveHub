@@ -50,6 +50,11 @@
     chatFilters: new Set(["comment", "gift", "system"]),
     eventFilters: new Set(["join", "barrage", "follow", "share"]),
   };
+  const userHistory = { rows: [], total: 0, offset: 0, limit: 100 };
+  const userHistoryCache = new Map();
+  const userCheckResults = new Map();
+  const countryChecksStarted = new Set();
+  let userHistoryRequestId = 0;
   let specialChatRows = new WeakMap();
   let specialEventRows = new WeakMap();
   const SPECIAL_CHAT_KINDS = new Set(["comment", "gift", "system"]);
@@ -189,15 +194,121 @@
     return special.trusted.find((user) => String(user.id) === String(id));
   }
 
+  function cacheUserHistory(user) {
+    const id = String(user?.id || "");
+    if (!id) return;
+    userHistoryCache.set(id, user);
+    const family = trustedUser(id);
+    if (family) {
+      family.unique_id = family.unique_id || user.unique_id || "";
+      family.nickname = family.nickname || user.nickname || "";
+      family.country = family.country || user.country || "";
+    }
+  }
+
   function renderTrustedUsers() {
-    $("trustedUsers").innerHTML = special.trusted.length
-      ? special.trusted.map((user) => `<div class="trusted-user">
+    const query = $("trustedSearch").value.trim().toLowerCase().replace(/^@/, "");
+    const users = special.trusted.filter((user) => [user.id, user.unique_id, user.nickname, user.country, user.note]
+      .some((value) => String(value || "").toLowerCase().includes(query)));
+    $("trustedUsers").innerHTML = users.length
+      ? users.map((user) => `<div class="trusted-user">
           <span class="trusted-tag family">Người nhà</span>
           <span class="trusted-info"><b>${esc(user.nickname || user.unique_id || user.id)}</b>
-            <small>ID ${esc(user.id)}${user.note ? " · " + esc(user.note) : ""}</small></span>
+            <small>ID ${esc(user.id)}${user.unique_id ? ` · @${esc(user.unique_id)}` : ""}${user.country ? ` · ${esc(user.country)}` : ""}${user.note ? ` · ${esc(user.note)}` : ""}</small></span>
           <button class="btn sm ghost" data-trusted-delete="${esc(user.id)}" aria-label="Xóa ID tin cậy">Xóa</button>
         </div>`).join("")
-      : `<div class="muted small">Chưa lưu ID tin cậy nào.</div>`;
+      : `<div class="muted small">${special.trusted.length ? "Không tìm thấy người nhà phù hợp." : "Chưa lưu ID tin cậy nào."}</div>`;
+  }
+
+  function renderUserHistory() {
+    const body = $("userHistory");
+    const q = $("userHistorySearch").value.trim();
+    $("userHistoryCount").textContent = q
+      ? `${userHistory.total.toLocaleString("vi-VN")} kết quả`
+      : `${userHistory.total.toLocaleString("vi-VN")} user đã lưu`;
+    body.innerHTML = userHistory.rows.length
+      ? userHistory.rows.map((user) => {
+        const id = String(user.id || "");
+        const result = userCheckResults.get(id);
+        const status = user.country
+          ? esc(user.country)
+          : `<span class="user-history-status${user.country_error ? " error" : ""}">${esc(user.country_error || "Chưa có quốc gia")}</span>`;
+        const action = user.country
+          ? `<button class="btn sm" data-user-check="${esc(id)}">Check user</button>`
+          : `<button class="btn sm" data-country-check="${esc(id)}">Tra quốc gia</button>`;
+        const seen = new Date(Number(user.first_seen || 0) * 1000);
+        const checkText = result
+          ? `<small class="user-history-status">Check: ${result.details} quà · ${result.rooms} room</small>`
+          : "";
+        return `<tr>
+          <td><span class="user-history-name"><b>${esc(user.nickname || user.unique_id || id)}</b>${user.unique_id ? `<small>@${esc(user.unique_id)}</small>` : ""}</span></td>
+          <td>${esc(id)}</td>
+          <td>${status}</td>
+          <td>${Number.isNaN(seen.getTime()) ? "—" : esc(seen.toLocaleString("vi-VN"))}</td>
+          <td>${action}${checkText}</td>
+        </tr>`;
+      }).join("")
+      : `<tr><td colspan="5" class="muted small">${q ? "Không tìm thấy user phù hợp." : "Chưa ghi nhận user nào."}</td></tr>`;
+    $("userHistoryMore").hidden = userHistory.offset >= userHistory.total;
+  }
+
+  async function loadUserHistory(reset = true) {
+    const query = $("userHistorySearch").value.trim();
+    const offset = reset ? 0 : userHistory.offset;
+    const requestId = ++userHistoryRequestId;
+    const params = new URLSearchParams({ q: query, offset: String(offset), limit: String(userHistory.limit) });
+    const data = await api("GET", `/api/user-history?${params.toString()}`);
+    if (requestId !== userHistoryRequestId || query !== $("userHistorySearch").value.trim()) return;
+    userHistory.rows = reset ? data.users || [] : userHistory.rows.concat(data.users || []);
+    userHistory.offset = Number(data.offset || 0) + (data.users || []).length;
+    userHistory.total = Number(data.total || 0);
+    (data.users || []).forEach(cacheUserHistory);
+    renderTrustedUsers();
+    renderUserHistory();
+  }
+
+  const countryCheckQueue = [];
+  let countryCheckRunning = false;
+
+  function observeUser(user) {
+    const id = String(user?.id || "").trim();
+    if (!id || countryChecksStarted.has(id)) return;
+    countryChecksStarted.add(id);
+    const known = userHistoryCache.get(id);
+    if (known?.country) return;
+    if (!known) {
+      cacheUserHistory({
+        id, unique_id: user.unique_id || "", nickname: user.nickname || "",
+        country: "", first_seen: Date.now() / 1000, country_error: "",
+      });
+    }
+    countryCheckQueue.push({ id, user });
+    processCountryChecks();
+  }
+
+  async function processCountryChecks() {
+    if (countryCheckRunning) return;
+    countryCheckRunning = true;
+    while (countryCheckQueue.length) {
+      const { id, user } = countryCheckQueue.shift();
+      try {
+        const data = await api("POST", `/api/user-history/${enc(id)}/country`, {
+          unique_id: user.unique_id || "", nickname: user.nickname || "",
+        });
+        if (data.user) cacheUserHistory(data.user);
+        const context = ucard._ctx;
+        if (!ucard.hidden && String(context?.u?.id) === id) {
+          ucard.innerHTML = cardHTML(context.u, context.data);
+        }
+        await loadUserHistory(true);
+      } catch (err) {
+        const current = userHistoryCache.get(id) || { id };
+        current.country_error = err.message;
+        cacheUserHistory(current);
+        await loadUserHistory(true).catch(() => renderUserHistory());
+      }
+    }
+    countryCheckRunning = false;
   }
 
   function updateSpecialState(data) {
@@ -232,7 +343,7 @@
     try {
       const data = await api("POST", "/api/trusted-users", {
         id, nickname: $("trustedNickname").value.trim(), category: "family",
-        note: $("trustedNote").value.trim(),
+        unique_id: $("trustedUniqueId").value.trim(), note: $("trustedNote").value.trim(),
       });
       updateSpecialState(data);
       $("trustedForm").reset();
@@ -247,6 +358,55 @@
       updateSpecialState(await api("DELETE", `/api/trusted-users/${enc(button.dataset.trustedDelete)}`));
       toast("Đã xóa ID khỏi danh sách tin cậy", "ok", 2500);
     } catch (err) { toast(err.message, "err"); }
+  });
+  $("trustedSearch").addEventListener("input", renderTrustedUsers);
+
+  let userHistorySearchTimer = null;
+  $("userHistorySearch").addEventListener("input", () => {
+    clearTimeout(userHistorySearchTimer);
+    userHistorySearchTimer = setTimeout(() => loadUserHistory(true).catch((err) => {
+      $("userHistoryCount").textContent = err.message;
+    }), 180);
+  });
+  $("userHistoryMore").addEventListener("click", () => loadUserHistory(false).catch((err) => toast(err.message, "err")));
+  $("userHistory").addEventListener("click", async (e) => {
+    const countryButton = e.target.closest("[data-country-check]");
+    const checkButton = e.target.closest("[data-user-check]");
+    const button = countryButton || checkButton;
+    if (!button) return;
+    const id = countryButton ? countryButton.dataset.countryCheck : checkButton.dataset.userCheck;
+    const user = userHistoryCache.get(id) || userHistory.rows.find((row) => String(row.id) === id);
+    if (!user) return;
+    button.disabled = true;
+    const previous = button.textContent;
+    button.textContent = "Đang kiểm tra…";
+    try {
+      if (countryButton) {
+        countryChecksStarted.delete(id);
+        const data = await api("POST", `/api/user-history/${enc(id)}/country`, {
+          unique_id: user.unique_id || "", nickname: user.nickname || "", force: true,
+        });
+        if (data.user) cacheUserHistory(data.user);
+        toast(data.user?.country ? `Đã lưu quốc gia ${data.user.country}` : "API chưa trả tên quốc gia cho user này.", data.user?.country ? "ok" : "info");
+      } else {
+        const data = await api("POST", `/api/user-history/${enc(id)}/check`, {
+          unique_id: user.unique_id || "", nickname: user.nickname || "",
+        });
+        const details = Array.isArray(data.check?.details) ? data.check.details.length : 0;
+        const roomsCount = Array.isArray(data.check?.rooms) ? data.check.rooms.length : 0;
+        userCheckResults.set(id, { details, rooms: roomsCount });
+        toast(`Check @${user.unique_id}: ${details} bản ghi quà tại ${roomsCount} room.`, "ok");
+      }
+      await loadUserHistory(true);
+    } catch (err) {
+      toast(err.message, "err");
+      const current = userHistoryCache.get(id) || user;
+      if (countryButton) current.country_error = err.message;
+      userHistoryCache.set(id, current);
+      renderUserHistory();
+    } finally {
+      if (button.isConnected) { button.disabled = false; button.textContent = previous; }
+    }
   });
 
   $("tabs").addEventListener("click", (e) => {
@@ -429,17 +589,29 @@
     return `${known ? `<span class="uc-status trusted family">${ic("heart")}Người nhà${known.note ? " · " + esc(known.note) : ""}</span>` : ""}
       ${scope ? `<span class="uc-status blocked">${ic("ban")}${scope}</span>` : ""}`;
   }
+  function isBlockedInScope(roomUid, userId) {
+    const recorded = special.blocked[String(userId)] || [];
+    if (ui.active === SPECIAL_UID && special.rooms.has(String(roomUid || "").toLowerCase())) {
+      return [...special.rooms].some((uid) => recorded.some((room) => room.toLowerCase() === uid));
+    }
+    return recorded.some((room) => room.toLowerCase() === String(roomUid || "").toLowerCase());
+  }
   function blockButtonHTML(roomUid, u) {
     const r = rooms.get(roomUid);
     if (!u?.id || (r?.room && String(r.room.owner_id) === String(u.id))) return "";
-    return `<button class="btn sm danger" data-act="block">${ic("ban")}Chặn user</button>`;
+    const blocked = isBlockedInScope(roomUid, u.id);
+    const action = blocked ? "unblock" : "block";
+    return `<button class="btn sm ${blocked ? "uc-unblock-btn" : "uc-block-btn"}" data-act="${action}">${ic(blocked ? "check" : "ban")}${blocked ? "Gỡ chặn" : "Chặn user"}</button>`;
   }
-  async function blockUser(roomUid, u, btn) {
+  async function moderateUser(roomUid, u, btn, action) {
     const context = ucard._ctx;
     const old = btn.innerHTML; btn.disabled = true; btn.textContent = "Đang gửi…";
     try {
       const isSpecial = ui.active === SPECIAL_UID && special.rooms.has(roomUid.toLowerCase());
-      const j = await api("POST", isSpecial ? "/api/special-mode/block-user" : roomUrl(roomUid, "/block-user"), { user_id: String(u.id) });
+      const path = isSpecial
+        ? `/api/special-mode/${action}-user`
+        : roomUrl(roomUid, `/${action}-user`);
+      const j = await api("POST", path, { user_id: String(u.id) });
       if (j.blocked_users) special.blocked = j.blocked_users;
       if (j.trusted_users) special.trusted = j.trusted_users;
       if (j.rooms) special.rooms = new Set(j.rooms.map((uid) => uid.toLowerCase()));
@@ -447,8 +619,10 @@
       const succeeded = results.filter((result) => result.ok).length;
       const failed = results.filter((result) => !result.ok);
       toast(failed.length
-        ? `Đã block ${succeeded}/${results.length} room.\n${failed.map((result) => `@${result.room}: ${result.error}`).join("\n")}`
-        : (isSpecial ? `Đã block ${succeeded} room được chọn` : `Đã block user trong @${roomUid}`),
+        ? `${action === "block" ? "Đã block" : "Đã gỡ chặn"} ${succeeded}/${results.length} room.\n${failed.map((result) => `@${result.room}: ${result.error}`).join("\n")}`
+        : (isSpecial
+          ? `${action === "block" ? "Đã block" : "Đã gỡ chặn"} ${succeeded} room được chọn`
+          : `${action === "block" ? "Đã block user" : "Đã gỡ chặn user"} trong @${roomUid}`),
       failed.length ? "err" : "ok", 6500);
       if (ucard._ctx === context) ucard.innerHTML = cardHTML(context.u, context.data);
       renderTrustedUsers();
@@ -637,7 +811,7 @@
     li.className = specialEventClassName(ev);
     li.dataset.kind = ev.kind;
     li.dataset.room = uid;
-    li.dataset.q = [ev.user?.nickname, ev.user?.unique_id, ev.text, ev.gift, uid].filter(Boolean).join(" ").toLowerCase();
+    li.dataset.q = [ev.user?.nickname, ev.user?.unique_id, ev.user?.id, ev.text, ev.gift, uid].filter(Boolean).join(" ").toLowerCase();
     li.innerHTML = specialEventHTML(uid, ev, r);
     li._user = ev.user;
     const filters = isChat ? special.chatFilters : special.eventFilters;
@@ -662,7 +836,7 @@
     if (li?.isConnected) {
       const r = rooms.get(uid);
       li.className = specialEventClassName(ev);
-      li.dataset.q = [ev.user?.nickname, ev.user?.unique_id, ev.text, ev.gift, uid].filter(Boolean).join(" ").toLowerCase();
+      li.dataset.q = [ev.user?.nickname, ev.user?.unique_id, ev.user?.id, ev.text, ev.gift, uid].filter(Boolean).join(" ").toLowerCase();
       li.innerHTML = specialEventHTML(uid, ev, r);
       li._user = ev.user;
     } else {
@@ -690,46 +864,36 @@
     const blocked = special.blocked[String(ev.user.id)] || [];
     const inSelected = [...special.rooms].filter((selected) => blocked.some((name) => name.toLowerCase() === selected)).length;
     const status = inSelected ? `<span class="special-quick-block-status">Đã block ${inSelected}/${special.rooms.size}</span>` : "";
-    const button = `<span class="special-quick-block-wrap"><button class="btn sm danger special-quick-block" data-special-block>${ic("ban")}Chặn</button>${status}</span>`;
+    const action = inSelected ? "unblock" : "block";
+    const button = `<span class="special-quick-block-wrap"><button class="btn sm ${action === "block" ? "danger" : ""} special-quick-block" data-special-moderate="${action}">${ic(action === "block" ? "ban" : "check")}${action === "block" ? "Chặn" : "Gỡ chặn"}</button>${status}</span>`;
     body = body.replace("</time>", `</time>${button}`);
     return `<div class="special-event-content">${roomBadge}${body}</div>`;
   }
 
   $("specialEventFeed").addEventListener("click", async (e) => {
-    const button = e.target.closest("[data-special-block]");
+    const button = e.target.closest("[data-special-moderate]");
     if (!button) return;
     e.preventDefault();
     e.stopPropagation();
     const li = button.closest("li");
     const user = li?._user;
     if (!user?.id) return;
+    const action = button.dataset.specialModerate;
     button.disabled = true;
     const previous = button.innerHTML;
-    button.textContent = "Đang chặn…";
+    button.textContent = action === "block" ? "Đang chặn…" : "Đang gỡ chặn…";
     try {
-      const result = await api("POST", "/api/special-mode/block-user", { user_id: String(user.id) });
+      const result = await api("POST", `/api/special-mode/${action}-user`, { user_id: String(user.id) });
       special.blocked = result.blocked_users || special.blocked;
       const statuses = result.statuses || [];
       const succeeded = statuses.filter((status) => status.ok).length;
       const failed = statuses.filter((status) => !status.ok);
       toast(failed.length
-        ? `Đã block ${succeeded}/${statuses.length} room.\n${failed.map((status) => `@${status.room}: ${status.error}`).join("\n")}`
-        : `Đã block ${succeeded} room được chọn`,
+        ? `${action === "block" ? "Đã block" : "Đã gỡ chặn"} ${succeeded}/${statuses.length} room.\n${failed.map((status) => `@${status.room}: ${status.error}`).join("\n")}`
+        : `${action === "block" ? "Đã block" : "Đã gỡ chặn"} ${succeeded} room được chọn`,
       failed.length ? "err" : "ok", 6500);
-      const wrap = button.closest(".special-quick-block-wrap");
-      if (wrap && succeeded) {
-        button.textContent = `Đã block ${succeeded}/${statuses.length}`;
-        let status = wrap.querySelector(".special-quick-block-status");
-        if (!status) {
-          status = document.createElement("span");
-          status.className = "special-quick-block-status";
-          wrap.appendChild(status);
-        }
-        status.textContent = `${succeeded}/${special.rooms.size} room`;
-      } else {
-        button.disabled = false;
-        button.innerHTML = previous;
-      }
+      if (succeeded) renderSpecialFeed();
+      else { button.disabled = false; button.innerHTML = previous; }
     } catch (err) {
       toast(err.message, "err");
       button.disabled = false;
@@ -749,7 +913,8 @@
 
   function specialSearchMatches(li, isChat) {
     const input = $(isChat ? "specialChatSearch" : "specialEventSearch");
-    return !input.value.trim() || li.dataset.q.includes(input.value.trim().toLowerCase());
+    const query = input.value.trim().toLowerCase().replace(/^@/, "");
+    return !query || li.dataset.q.includes(query);
   }
 
   function populateSpecialFeed(id, items, emptyText) {
@@ -765,7 +930,7 @@
   }
 
   function refilterSpecial(id, isChat, filters) {
-    const q = $(isChat ? "specialChatSearch" : "specialEventSearch").value.trim().toLowerCase();
+    const q = $(isChat ? "specialChatSearch" : "specialEventSearch").value.trim().toLowerCase().replace(/^@/, "");
     for (const li of $(id).children) {
       li.classList.toggle("hide", !filters.has(li.dataset.kind) || (q && !li.dataset.q.includes(q)));
     }
@@ -807,7 +972,7 @@
     }
     li.className = ev.kind + (ACT[ev.kind] ? " compact" : "") + (ev.streaking ? " streak" : "");
     li.dataset.kind = ev.kind;
-    li.dataset.q = [ev.user?.nickname, ev.user?.unique_id, ev.text, ev.gift].filter(Boolean).join(" ").toLowerCase();
+    li.dataset.q = [ev.user?.nickname, ev.user?.unique_id, ev.user?.id, ev.text, ev.gift].filter(Boolean).join(" ").toLowerCase();
     li.innerHTML = eventHTML(ev);
     li._user = ev.user;
     li.classList.toggle("hide", !matches(li));
@@ -825,7 +990,7 @@
     b.classList.toggle("on", ui.filters.has(k));
     refilter();
   });
-  $("search").addEventListener("input", (e) => { ui.search = e.target.value.trim().toLowerCase(); refilter(); });
+  $("search").addEventListener("input", (e) => { ui.search = e.target.value.trim().toLowerCase().replace(/^@/, ""); refilter(); });
 
   // ------------------------------------------------------------ cửa sổ thông tin người xem
   const ucard = $("userCard");
@@ -845,10 +1010,26 @@
     ucard.style.left = left + "px"; ucard.style.top = top + "px";
   }
 
+  function countryBadgeHTML(country) {
+    const value = String(country || "").trim();
+    if (!value) return "";
+    const match = value.match(/^([a-z]{2})(?:\s*[-–·]\s*(.+))?$/i);
+    if (!match) return `<span class="uc-country">${ic("globe")}${esc(value)}</span>`;
+    const code = match[1].toUpperCase();
+    const label = match[2] || (typeof Intl.DisplayNames === "function"
+      ? new Intl.DisplayNames([navigator.language || "en"], { type: "region" }).of(code)
+      : code);
+    const flag = String.fromCodePoint(...[...code].map((letter) => letter.charCodeAt(0) + 127397));
+    return `<span class="uc-country" title="${esc(label)}"><span class="uc-country-flag" aria-hidden="true">${flag}</span><b>${esc(code)}</b><span>${esc(label || code)}</span></span>`;
+  }
+
   function cardHTML(u, d) {
     const st = d && d.stats;
     const link = `https://www.tiktok.com/@${encodeURIComponent(u.unique_id || "")}`;
-    ucard.classList.toggle("family", !!trustedUser(u.id));
+    const savedUser = userHistoryCache.get(String(u.id));
+    const country = u.country || savedUser?.country || "";
+    const family = !!trustedUser(u.id);
+    ucard.classList.toggle("family", family);
     const stat = (icon, label, v) => `<div><span>${icon} ${label}</span><b>${v}</b></div>`;
     let body;
     if (d === undefined) body = `<div class="muted small uc-pad">Đang tải…</div>`;
@@ -879,7 +1060,12 @@
     return `
       <div class="uc-head">
         <img class="avatar xl" src="${esc(u.avatar || "")}" alt="" onerror="this.style.visibility='hidden'">
-        <div class="uc-id"><b>${esc(u.nickname)}</b><span class="muted">@${esc(u.unique_id || "")}</span>
+        <div class="uc-id">
+          <div class="uc-name-row"><a class="uc-name-link" href="${link}" target="_blank" rel="noopener noreferrer" title="Mở hồ sơ TikTok">${esc(u.nickname || u.unique_id || "Người xem")}${ic("external")}</a>
+            ${family ? `<span class="uc-family-mark" title="Người nhà" aria-label="Người nhà">${ic("heart")}</span>` : ""}
+          </div>
+          <span class="muted">@${esc(u.unique_id || "")}</span>
+          ${country ? `<div class="uc-meta-chips">${countryBadgeHTML(country)}</div>` : ""}
           ${u.followers || u.following ? `<span class="muted small">${fmt(u.followers)} follower · ${fmt(u.following)} đang follow</span>` : ""}</div>
         <button class="uc-x" data-close aria-label="Đóng" title="Đóng (Esc)">${ic("x")}</button>
       </div>
@@ -887,7 +1073,6 @@
       <div class="uc-user-state">${blockHTML(ucard._ctx && ucard._ctx.roomUid, u)}</div>
       ${body}
       <div class="uc-actions">
-        <a class="btn sm primary" href="${link}" target="_blank" rel="noopener noreferrer">${ic("external")}Mở TikTok</a>
         ${blockButtonHTML(ucard._ctx && ucard._ctx.roomUid, u)}
         <button class="btn sm" data-act="filter">${ic("filter")}Lọc bình luận</button>
         <button class="btn sm" data-act="copy">${ic("copy")}Copy @id</button>
@@ -897,6 +1082,7 @@
 
   async function openUserCard(roomUid, u, anchor, eventKind = "") {
     if (!u || !u.id) return;
+    observeUser(u);
     const seq = ++ucardSeq;
     ucard._ctx = { roomUid, u, data: undefined, eventKind };
     ucard.innerHTML = cardHTML(u, undefined);
@@ -907,6 +1093,11 @@
       const r = await fetch(`/api/rooms/${enc(roomUid)}/users/${enc(u.id)}`);
       const j = await r.json();
       if (j.ok) d = j;
+    } catch (_) {}
+    try {
+      const response = await fetch(`/api/user-history/${enc(u.id)}`);
+      const history = await response.json();
+      if (history.ok && history.user) cacheUserHistory(history.user);
     } catch (_) {}
     if (seq !== ucardSeq) return;
     const user = (d && d.user) ? { ...u, ...d.user } : u;
@@ -922,13 +1113,14 @@
     if (act === "copy") {
       try { await navigator.clipboard.writeText("@" + ctx.u.unique_id); e.target.closest("button").innerHTML = ic("check") + "Đã copy"; }
       catch (_) { prompt("Copy:", "@" + ctx.u.unique_id); }
-    } else if (act === "block") {
-      blockUser(ctx.roomUid, ctx.u, e.target.closest("button"));
+    } else if (act === "block" || act === "unblock") {
+      moderateUser(ctx.roomUid, ctx.u, e.target.closest("button"), act);
     } else if (act === "trust-family") {
       try {
         const data = await api("POST", "/api/trusted-users", {
           id: String(ctx.u.id), nickname: ctx.u.nickname || "", unique_id: ctx.u.unique_id || "",
-          category: "family", note: trustedUser(ctx.u.id)?.note || "",
+            category: "family", country: userHistoryCache.get(String(ctx.u.id))?.country || ctx.u.country || "",
+            note: trustedUser(ctx.u.id)?.note || "",
         });
         updateSpecialState(data);
         if (ucard._ctx === ctx) ucard.innerHTML = cardHTML(ctx.u, ctx.data);
@@ -1325,6 +1517,7 @@
     const isActive = ui.active === uid;
     if (type === "event") {
       const ev = storeEvent(r, data);
+      observeUser(ev.user);
       addMini(r, ev);
       if (isActive) addEventLi(ev);
       if (ui.active === SPECIAL_UID) appendSpecialEvent(uid, ev);
@@ -1364,7 +1557,9 @@
 
   function connectSSE() {
     const es = new EventSource("/api/events");
-    es.onopen = () => fetch("/api/state").then((r) => r.json()).then(applySnapshot);
+    es.onopen = () => fetch("/api/state").then((r) => r.json()).then(applySnapshot)
+      .then(() => loadUserHistory(true))
+      .catch((err) => toast(err.message || "Không thể tải dữ liệu LiveHub.", "err"));
     es.onmessage = onMessage;
   }
 

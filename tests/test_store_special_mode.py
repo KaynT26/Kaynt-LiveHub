@@ -38,17 +38,43 @@ class SpecialModeStoreTests(unittest.TestCase):
         })
         store.record_block("12345", "creator")
         store.record_block("12345", "creator")
+        store.record_block("12345", "second")
+        store.record_unblock("12345", "CREATOR")
 
         saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["trusted_users"], [{
             "id": "12345", "nickname": "Person", "unique_id": "person",
-            "category": "family", "note": "Support",
+            "category": "family", "note": "Support", "country": "",
         }])
-        self.assertEqual(saved["blocked_users"], {"12345": ["creator"]})
+        self.assertEqual(saved["blocked_users"], {"12345": ["second"]})
+
+        store.record_unblock("12345", "second")
+        self.assertEqual(store.get()["blocked_users"], {})
 
     def test_trusted_user_requires_numeric_id(self) -> None:
         with self.assertRaisesRegex(ValueError, "phải là số"):
             store.save_trusted_user({"id": "not-an-id"})
+
+    def test_user_history_deduplicates_and_fills_missing_profile_fields(self) -> None:
+        self.assertTrue(store.record_seen_user({"id": "12345", "unique_id": "@person", "nickname": "Person"}))
+        self.assertFalse(store.record_seen_user({"id": "12345", "unique_id": "person", "nickname": "Person"}))
+
+        user = store.update_seen_user("12345", {"country": "VN", "country_error": ""})
+        self.assertEqual(user["unique_id"], "person")
+        self.assertEqual(user["country"], "VN")
+        users, total = store.search_user_history("person")
+        self.assertEqual(total, 1)
+        self.assertEqual(users[0]["id"], "12345")
+
+    def test_trusted_user_uses_unique_id_and_country_from_history(self) -> None:
+        store.record_seen_user({"id": "12345", "unique_id": "person", "nickname": "Person"})
+        store.update_seen_user("12345", {"country": "VN"})
+
+        store.save_trusted_user({"id": "12345"})
+
+        trusted = store.get()["trusted_users"][0]
+        self.assertEqual(trusted["unique_id"], "person")
+        self.assertEqual(trusted["country"], "VN")
 
 
 if __name__ == "__main__":

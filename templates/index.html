@@ -162,11 +162,31 @@
         <div class="card-head"><h2>Danh sách người nhà</h2><span class="muted small">Thẻ người nhà sẽ được làm nổi bật</span></div>
         <form id="trustedForm" class="trusted-form">
           <input id="trustedId" inputmode="numeric" placeholder="TikTok user ID" required>
+          <input id="trustedUniqueId" placeholder="unique_id (không bắt buộc)">
           <input id="trustedNickname" placeholder="Tên hiển thị (không bắt buộc)">
           <input id="trustedNote" placeholder="Ghi chú (không bắt buộc)">
           <button class="btn primary" type="submit">Lưu ID</button>
         </form>
+        <div class="field search-field trusted-search">
+          <input id="trustedSearch" type="search" placeholder="Tìm người nhà theo unique_id, tên hoặc ID" aria-label="Tìm người nhà">
+        </div>
         <div id="trustedUsers" class="trusted-users"></div>
+      </section>
+      <section class="card user-history-card">
+        <div class="card-head">
+          <h2>Lịch sử người xem</h2>
+          <span id="userHistoryCount" class="muted small">Đang tải…</span>
+        </div>
+        <div class="field search-field">
+          <input id="userHistorySearch" type="search" placeholder="Tìm theo unique_id, tên hoặc user ID" aria-label="Tìm lịch sử người xem">
+        </div>
+        <div class="user-history-scroll">
+          <table class="user-history-table">
+            <thead><tr><th>unique_id / Tên</th><th>User ID</th><th>Quốc gia</th><th>Lần đầu thấy</th><th></th></tr></thead>
+            <tbody id="userHistory"></tbody>
+          </table>
+        </div>
+        <button id="userHistoryMore" class="btn sm ghost user-history-more" type="button" hidden>Tải thêm</button>
       </section>
       <section class="card special-live-card">
         <div class="card-head">

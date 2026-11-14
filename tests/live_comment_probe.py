@@ -15,7 +15,7 @@ from TikTokLive.client.errors import UserOfflineError
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEST_ENV = os.path.join(ROOT, "test.env")
-CHAT_URL = "https://webcast.tiktok.com/webcast/room/chat/"
+CHAT_URL = "https://webcast.tiktok.com/webcast/rooms/{room_id}/chat"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"
@@ -71,7 +71,7 @@ def build_direct_request(
         "Origin": "https://www.tiktok.com",
         "Referer": "https://www.tiktok.com/",
     }
-    return CHAT_URL, params, cookies, headers
+    return CHAT_URL.format(room_id=actual_room), params, cookies, headers
 
 
 def _safe_response(response: httpx.Response) -> dict[str, Any]:

@@ -21,7 +21,10 @@ class BuildDirectRequestTests(unittest.TestCase):
     def test_builds_request_with_sessionid_and_target_idc_cookies(self) -> None:
         url, params, cookies, headers = build_direct_request(captured_values())
 
-        self.assertEqual(url, "https://webcast.tiktok.com/webcast/room/chat/")
+        self.assertEqual(
+            url,
+            "https://webcast.tiktok.com/webcast/rooms/7692014932523600641/chat",
+        )
         self.assertEqual(params["room_id"], "7692014932523600641")
         self.assertEqual(params["content"], "LiveHub probe")
         self.assertEqual(params["aid"], "1988")

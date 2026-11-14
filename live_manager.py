@@ -568,6 +568,8 @@ class LiveSession:
             self.recent.append(ev)
             if u and u.get("id"):
                 self._track_user(u, ev)
+        if u and u.get("id"):
+            store.record_seen_user(u)
         self._publish("event", ev)
         if self._log_fp:
             try:

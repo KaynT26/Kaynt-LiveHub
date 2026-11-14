@@ -13,6 +13,7 @@ import copy
 import json
 import os
 import threading
+import time
 from typing import Any, Callable, Dict, List
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -26,6 +27,7 @@ DEFAULTS: Dict[str, Any] = {
     "rooms": [],                # [{"unique_id", "auto_reconnect", "auto_record", "room_id"}]
     "special_rooms": [],
     "trusted_users": [],
+    "user_history": {},
     "blocked_users": {},
     "session": {"sessionid": "", "target_idc": "", "mode": "auto", "consent": False},
     "sign_api_key": "",
@@ -78,12 +80,16 @@ def update(fn: Callable[[Dict[str, Any]], None]) -> Dict[str, Any]:
         if not _data:
             load()
         fn(_data)
-        os.makedirs(DATA_DIR, exist_ok=True)
-        tmp = PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, PATH)
+        _write_locked()
         return copy.deepcopy(_data)
+
+
+def _write_locked() -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(_data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, PATH)
 
 
 # ----------------------------------------------------------------- phòng
@@ -144,9 +150,14 @@ def save_trusted_user(user: Dict[str, str]) -> None:
         "unique_id": str(user.get("unique_id") or "").strip().lstrip("@")[:80],
         "category": "family",
         "note": str(user.get("note") or "").strip()[:200],
+        "country": str(user.get("country") or "").strip()[:80],
     }
 
     def fn(d: Dict[str, Any]) -> None:
+        history = d.get("user_history", {}).get(user_id, {})
+        entry["nickname"] = entry["nickname"] or str(history.get("nickname") or "")
+        entry["unique_id"] = entry["unique_id"] or str(history.get("unique_id") or "")
+        entry["country"] = entry["country"] or str(history.get("country") or "")
         users = d.setdefault("trusted_users", [])
         users[:] = [item for item in users if str(item.get("id")) != user_id]
         users.append(entry)
@@ -159,12 +170,106 @@ def remove_trusted_user(user_id: str) -> None:
     ))
 
 
+def record_seen_user(user: Dict[str, Any]) -> bool:
+    user_id = str(user.get("id") or "").strip()[:80]
+    if not user_id:
+        return False
+    unique_id = str(user.get("unique_id") or "").strip().lstrip("@")[:80]
+    nickname = str(user.get("nickname") or "").strip()[:80]
+    now = time.time()
+    with _lock:
+        if not _data:
+            load()
+        history = _data.setdefault("user_history", {})
+        existing = history.get(user_id)
+        if existing:
+            changed = False
+            for key, value in (("unique_id", unique_id), ("nickname", nickname)):
+                if value and not existing.get(key):
+                    existing[key] = value
+                    changed = True
+            if changed:
+                _write_locked()
+            return False
+        history[user_id] = {
+            "id": user_id,
+            "unique_id": unique_id,
+            "nickname": nickname,
+            "country": "",
+            "first_seen": now,
+            "country_checked_at": None,
+            "country_error": "",
+        }
+        _write_locked()
+        return True
+
+
+def update_seen_user(user_id: str, values: Dict[str, Any]) -> Dict[str, Any]:
+    user_id = str(user_id or "").strip()[:80]
+    if not user_id:
+        raise ValueError("ID người dùng không hợp lệ")
+    allowed = {"unique_id", "nickname", "country", "country_checked_at", "country_error"}
+    updates = {key: value for key, value in values.items() if key in allowed}
+
+    def fn(d: Dict[str, Any]) -> None:
+        history = d.setdefault("user_history", {})
+        user = history.setdefault(user_id, {
+            "id": user_id,
+            "unique_id": "",
+            "nickname": "",
+            "country": "",
+            "first_seen": time.time(),
+            "country_checked_at": None,
+            "country_error": "",
+        })
+        for key, value in updates.items():
+            if key in ("unique_id", "nickname", "country"):
+                value = str(value or "").strip()
+            user[key] = value
+        if user_id:
+            for trusted in d.get("trusted_users", []):
+                if str(trusted.get("id")) == user_id:
+                    for key in ("unique_id", "nickname", "country"):
+                        if user.get(key):
+                            trusted[key] = user[key]
+
+    update(fn)
+    return get()["user_history"][user_id]
+
+
+def user_history(user_id: str = "") -> Dict[str, Any] | None:
+    history = get().get("user_history", {})
+    return history.get(str(user_id)) if user_id else history
+
+
+def search_user_history(query: str = "", offset: int = 0, limit: int = 100) -> tuple[List[Dict[str, Any]], int]:
+    q = str(query or "").strip().lower().lstrip("@")
+    users = list(user_history().values())
+    if q:
+        users = [
+            user for user in users
+            if q in " ".join(str(user.get(key) or "") for key in ("id", "unique_id", "nickname", "country")).lower()
+        ]
+    users.sort(key=lambda user: float(user.get("first_seen") or 0), reverse=True)
+    return users[offset:offset + limit], len(users)
+
+
 def record_block(user_id: str, room_uid: str) -> None:
     def fn(d: Dict[str, Any]) -> None:
         blocked = d.setdefault("blocked_users", {})
         rooms_for_user = blocked.setdefault(user_id, [])
         if room_uid not in rooms_for_user:
             rooms_for_user.append(room_uid)
+    update(fn)
+
+
+def record_unblock(user_id: str, room_uid: str) -> None:
+    def fn(d: Dict[str, Any]) -> None:
+        blocked = d.setdefault("blocked_users", {})
+        rooms_for_user = blocked.get(user_id, [])
+        rooms_for_user[:] = [uid for uid in rooms_for_user if str(uid).lower() != room_uid.lower()]
+        if not rooms_for_user:
+            blocked.pop(user_id, None)
     update(fn)
 
 
