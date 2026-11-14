@@ -180,9 +180,24 @@
         <div class="field search-field">
           <input id="userHistorySearch" type="search" placeholder="Tìm theo unique_id, tên hoặc user ID" aria-label="Tìm lịch sử người xem">
         </div>
+        <div class="user-history-filters">
+          <label class="sel">Quốc gia
+            <select id="userHistoryCountryFilter" aria-label="Lọc lịch sử theo quốc gia">
+              <option value="all">Tất cả</option>
+              <option value="known">Đã có quốc gia</option>
+              <option value="unknown">Chưa có quốc gia</option>
+            </select>
+          </label>
+          <label class="sel">Danh sách
+            <select id="userHistoryFamilyFilter" aria-label="Lọc lịch sử theo danh sách người nhà">
+              <option value="all">Tất cả user</option>
+              <option value="only">Người nhà</option>
+            </select>
+          </label>
+        </div>
         <div class="user-history-scroll">
           <table class="user-history-table">
-            <thead><tr><th>unique_id / Tên</th><th>User ID</th><th>Quốc gia</th><th>Lần đầu thấy</th><th></th></tr></thead>
+            <thead><tr><th>unique_id / Tên</th><th>User ID</th><th>Quốc gia</th><th>Lần đầu thấy</th><th>Tác vụ</th></tr></thead>
             <tbody id="userHistory"></tbody>
           </table>
         </div>

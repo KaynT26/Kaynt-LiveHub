@@ -55,6 +55,7 @@
   const userCheckResults = new Map();
   const countryChecksStarted = new Set();
   let userHistoryRequestId = 0;
+  let trustedRenderFrame = 0;
   let specialChatRows = new WeakMap();
   let specialEventRows = new WeakMap();
   const SPECIAL_CHAT_KINDS = new Set(["comment", "gift", "system"]);
@@ -207,58 +208,77 @@
   }
 
   function renderTrustedUsers() {
+    const root = $("trustedUsers");
     const query = $("trustedSearch").value.trim().toLowerCase().replace(/^@/, "");
     const users = special.trusted.filter((user) => [user.id, user.unique_id, user.nickname, user.country, user.note]
       .some((value) => String(value || "").toLowerCase().includes(query)));
-    $("trustedUsers").innerHTML = users.length
-      ? users.map((user) => `<div class="trusted-user">
+    if (!users.length) {
+      root.scrollTop = 0;
+      root.innerHTML = `<div class="muted small">${special.trusted.length ? "Không tìm thấy người nhà phù hợp." : "Chưa lưu ID tin cậy nào."}</div>`;
+      return;
+    }
+    const columns = Math.max(1, getComputedStyle(root).gridTemplateColumns.split(/\s+/).length);
+    const stride = 63;
+    const totalRows = Math.ceil(users.length / columns);
+    const maxScrollTop = Math.max(0, totalRows * stride - 7 - root.clientHeight);
+    const scrollTop = Math.min(root.scrollTop, maxScrollTop);
+    if (root.scrollTop !== scrollTop) root.scrollTop = scrollTop;
+    const firstRow = Math.min(totalRows, Math.max(0, Math.floor(scrollTop / stride) - 2));
+    const lastRow = Math.max(firstRow, Math.min(totalRows, Math.ceil((scrollTop + root.clientHeight) / stride) + 2));
+    const start = firstRow * columns;
+    const end = Math.min(users.length, lastRow * columns);
+    const before = firstRow ? `<div class="trusted-spacer" style="height:${firstRow * stride - 7}px"></div>` : "";
+    const afterRows = totalRows - lastRow;
+    const after = afterRows ? `<div class="trusted-spacer" style="height:${afterRows * stride - 7}px"></div>` : "";
+    root.innerHTML = `${before}${users.slice(start, end).map((user) => `<div class="trusted-user">
           <span class="trusted-tag family">Người nhà</span>
           <span class="trusted-info"><b>${esc(user.nickname || user.unique_id || user.id)}</b>
             <small>ID ${esc(user.id)}${user.unique_id ? ` · @${esc(user.unique_id)}` : ""}${user.country ? ` · ${esc(user.country)}` : ""}${user.note ? ` · ${esc(user.note)}` : ""}</small></span>
           <button class="btn sm ghost" data-trusted-delete="${esc(user.id)}" aria-label="Xóa ID tin cậy">Xóa</button>
-        </div>`).join("")
-      : `<div class="muted small">${special.trusted.length ? "Không tìm thấy người nhà phù hợp." : "Chưa lưu ID tin cậy nào."}</div>`;
+        </div>`).join("")}${after}`;
   }
 
   function renderUserHistory() {
     const body = $("userHistory");
     const q = $("userHistorySearch").value.trim();
+    const countryFilter = $("userHistoryCountryFilter").value;
+    const familyFilter = $("userHistoryFamilyFilter").value;
     $("userHistoryCount").textContent = q
       ? `${userHistory.total.toLocaleString("vi-VN")} kết quả`
       : `${userHistory.total.toLocaleString("vi-VN")} user đã lưu`;
     body.innerHTML = userHistory.rows.length
       ? userHistory.rows.map((user) => {
         const id = String(user.id || "");
-        const result = userCheckResults.get(id);
         const status = user.country
           ? esc(user.country)
           : `<span class="user-history-status${user.country_error ? " error" : ""}">${esc(user.country_error || "Chưa có quốc gia")}</span>`;
-        const action = user.country
-          ? `<button class="btn sm" data-user-check="${esc(id)}">Check user</button>`
-          : `<button class="btn sm" data-country-check="${esc(id)}">Tra quốc gia</button>`;
+        const action = user.country ? "" : `<button class="btn sm" data-country-check="${esc(id)}">Tra quốc gia</button>`;
         const seen = new Date(Number(user.first_seen || 0) * 1000);
-        const checkText = result
-          ? `<small class="user-history-status">Check: ${result.details} quà · ${result.rooms} room</small>`
-          : "";
         return `<tr>
           <td><span class="user-history-name"><b>${esc(user.nickname || user.unique_id || id)}</b>${user.unique_id ? `<small>@${esc(user.unique_id)}</small>` : ""}</span></td>
           <td>${esc(id)}</td>
           <td>${status}</td>
           <td>${Number.isNaN(seen.getTime()) ? "—" : esc(seen.toLocaleString("vi-VN"))}</td>
-          <td>${action}${checkText}</td>
+          <td>${action}</td>
         </tr>`;
       }).join("")
-      : `<tr><td colspan="5" class="muted small">${q ? "Không tìm thấy user phù hợp." : "Chưa ghi nhận user nào."}</td></tr>`;
+      : `<tr><td colspan="5" class="muted small">${q || countryFilter !== "all" || familyFilter !== "all" ? "Không tìm thấy user phù hợp." : "Chưa ghi nhận user nào."}</td></tr>`;
     $("userHistoryMore").hidden = userHistory.offset >= userHistory.total;
   }
 
   async function loadUserHistory(reset = true) {
     const query = $("userHistorySearch").value.trim();
+    const countryFilter = $("userHistoryCountryFilter").value;
+    const familyFilter = $("userHistoryFamilyFilter").value;
     const offset = reset ? 0 : userHistory.offset;
     const requestId = ++userHistoryRequestId;
-    const params = new URLSearchParams({ q: query, offset: String(offset), limit: String(userHistory.limit) });
+    const params = new URLSearchParams({
+      q: query, country: countryFilter, family: familyFilter,
+      offset: String(offset), limit: String(userHistory.limit),
+    });
     const data = await api("GET", `/api/user-history?${params.toString()}`);
-    if (requestId !== userHistoryRequestId || query !== $("userHistorySearch").value.trim()) return;
+    if (requestId !== userHistoryRequestId || query !== $("userHistorySearch").value.trim()
+      || countryFilter !== $("userHistoryCountryFilter").value || familyFilter !== $("userHistoryFamilyFilter").value) return;
     userHistory.rows = reset ? data.users || [] : userHistory.rows.concat(data.users || []);
     userHistory.offset = Number(data.offset || 0) + (data.users || []).length;
     userHistory.total = Number(data.total || 0);
@@ -359,7 +379,17 @@
       toast("Đã xóa ID khỏi danh sách tin cậy", "ok", 2500);
     } catch (err) { toast(err.message, "err"); }
   });
-  $("trustedSearch").addEventListener("input", renderTrustedUsers);
+  $("trustedSearch").addEventListener("input", () => {
+    $("trustedUsers").scrollTop = 0;
+    renderTrustedUsers();
+  });
+  $("trustedUsers").addEventListener("scroll", () => {
+    if (trustedRenderFrame) return;
+    trustedRenderFrame = requestAnimationFrame(() => {
+      trustedRenderFrame = 0;
+      renderTrustedUsers();
+    });
+  });
 
   let userHistorySearchTimer = null;
   $("userHistorySearch").addEventListener("input", () => {
@@ -368,35 +398,29 @@
       $("userHistoryCount").textContent = err.message;
     }), 180);
   });
+  ["userHistoryCountryFilter", "userHistoryFamilyFilter"].forEach((id) => {
+    $(id).addEventListener("change", () => loadUserHistory(true).catch((err) => {
+      $("userHistoryCount").textContent = err.message;
+    }));
+  });
   $("userHistoryMore").addEventListener("click", () => loadUserHistory(false).catch((err) => toast(err.message, "err")));
   $("userHistory").addEventListener("click", async (e) => {
     const countryButton = e.target.closest("[data-country-check]");
-    const checkButton = e.target.closest("[data-user-check]");
-    const button = countryButton || checkButton;
-    if (!button) return;
-    const id = countryButton ? countryButton.dataset.countryCheck : checkButton.dataset.userCheck;
+    if (!countryButton) return;
+    const button = countryButton;
+    const id = button.dataset.countryCheck;
     const user = userHistoryCache.get(id) || userHistory.rows.find((row) => String(row.id) === id);
     if (!user) return;
     button.disabled = true;
     const previous = button.textContent;
     button.textContent = "Đang kiểm tra…";
     try {
-      if (countryButton) {
-        countryChecksStarted.delete(id);
-        const data = await api("POST", `/api/user-history/${enc(id)}/country`, {
-          unique_id: user.unique_id || "", nickname: user.nickname || "", force: true,
-        });
-        if (data.user) cacheUserHistory(data.user);
-        toast(data.user?.country ? `Đã lưu quốc gia ${data.user.country}` : "API chưa trả tên quốc gia cho user này.", data.user?.country ? "ok" : "info");
-      } else {
-        const data = await api("POST", `/api/user-history/${enc(id)}/check`, {
-          unique_id: user.unique_id || "", nickname: user.nickname || "",
-        });
-        const details = Array.isArray(data.check?.details) ? data.check.details.length : 0;
-        const roomsCount = Array.isArray(data.check?.rooms) ? data.check.rooms.length : 0;
-        userCheckResults.set(id, { details, rooms: roomsCount });
-        toast(`Check @${user.unique_id}: ${details} bản ghi quà tại ${roomsCount} room.`, "ok");
-      }
+      countryChecksStarted.delete(id);
+      const data = await api("POST", `/api/user-history/${enc(id)}/country`, {
+        unique_id: user.unique_id || "", nickname: user.nickname || "", force: true,
+      });
+      if (data.user) cacheUserHistory(data.user);
+      toast(data.user?.country ? `Đã lưu quốc gia ${data.user.country}` : "API chưa trả tên quốc gia cho user này.", data.user?.country ? "ok" : "info");
       await loadUserHistory(true);
     } catch (err) {
       toast(err.message, "err");
@@ -425,7 +449,10 @@
     $("viewRoom").hidden = !uid || uid === SPECIAL_UID;
     $("viewSpecial").hidden = uid !== SPECIAL_UID;
     ui.detailWanted = true;
-    if (uid === SPECIAL_UID) renderSpecialFeed();
+    if (uid === SPECIAL_UID) {
+      renderTrustedUsers();
+      renderSpecialFeed();
+    }
     else if (uid) renderDetail();
     syncPlayers();
     if (uid && uid !== SPECIAL_UID && rooms.get(uid).status === "choose") askChoice(uid);   // phòng đang chờ chọn phiên -> hỏi luôn
@@ -1014,13 +1041,129 @@
     const value = String(country || "").trim();
     if (!value) return "";
     const match = value.match(/^([a-z]{2})(?:\s*[-–·]\s*(.+))?$/i);
-    if (!match) return `<span class="uc-country">${ic("globe")}${esc(value)}</span>`;
-    const code = match[1].toUpperCase();
-    const label = match[2] || (typeof Intl.DisplayNames === "function"
+    const aliases = {
+      BELGIUM: "BE", CANADA: "CA", CHINA: "CN", FRANCE: "FR", GERMANY: "DE",
+      INDIA: "IN", INDONESIA: "ID", ITALY: "IT", JAPAN: "JP", MALAYSIA: "MY",
+      NETHERLANDS: "NL", PHILIPPINES: "PH", SINGAPORE: "SG", "SOUTH KOREA": "KR",
+      THAILAND: "TH", "UNITED KINGDOM": "GB", UK: "GB", "UNITED STATES": "US",
+      "UNITED STATES OF AMERICA": "US", AUSTRALIA: "AU", VIETNAM: "VN", "VIET NAM": "VN", "VIỆT NAM": "VN",
+    };
+    const code = match ? match[1].toUpperCase() : aliases[value.toLocaleUpperCase()];
+    if (!code) return `<span class="uc-country">${ic("globe")}${esc(value)}</span>`;
+    const label = (match && match[2]) || (typeof Intl.DisplayNames === "function"
       ? new Intl.DisplayNames([navigator.language || "en"], { type: "region" }).of(code)
       : code);
-    const flag = String.fromCodePoint(...[...code].map((letter) => letter.charCodeAt(0) + 127397));
-    return `<span class="uc-country" title="${esc(label)}"><span class="uc-country-flag" aria-hidden="true">${flag}</span><b>${esc(code)}</b><span>${esc(label || code)}</span></span>`;
+    const countryName = match && match[2] ? match[2] : label;
+    return `<span class="uc-country" title="${esc(countryName || code)}"><img class="uc-country-flag" src="https://flagsapi.com/${code}/flat/64.png" alt="" loading="lazy" onerror="this.remove()"><b>${esc(code)}</b><span>${esc(countryName || code)}</span></span>`;
+  }
+
+  function checkNumber(record, keys) {
+    for (const key of keys) {
+      const value = record && record[key];
+      if (value === undefined || value === null || value === "") continue;
+      const number = Number(String(value).replace(/[,\s]/g, ""));
+      if (Number.isFinite(number)) return number;
+    }
+    return null;
+  }
+
+  function checkRoomLabel(room, allowGeneric = true) {
+    if (typeof room === "string" || typeof room === "number") return String(room);
+    if (!room || typeof room !== "object") return "";
+    const keys = ["room_name", "room_unique_id", "room_uid", "room_id", "roomName", "roomUniqueId", "roomUid", "roomId"];
+    if (allowGeneric) keys.push("unique_id", "uniqueId", "nickname", "username", "name", "id");
+    const normalized = new Map(Object.keys(room).map((key) => [key.toLowerCase(), key]));
+    for (const key of keys) {
+      const actual = normalized.get(key.toLowerCase());
+      const value = actual ? room[actual] : undefined;
+      if (typeof value === "string" || typeof value === "number") return String(value);
+      if (value && typeof value === "object") {
+        const label = checkRoomLabel(value, true);
+        if (label) return label;
+      }
+    }
+    for (const [key, value] of Object.entries(room)) {
+      if (/room|profile|info|detail/i.test(key) && value && typeof value === "object") {
+        const label = checkRoomLabel(value, true);
+        if (label) return label;
+      }
+    }
+    return "";
+  }
+
+  function checkRecords(value) {
+    if (Array.isArray(value)) return value;
+    if (!value || typeof value !== "object") return [];
+    for (const key of ["items", "list", "records", "data"]) {
+      if (Array.isArray(value[key])) return value[key];
+    }
+    if (checkRoomLabel(value)) return [value];
+    return Object.entries(value)
+      .filter(([key]) => !/^(count|total|summary)$/i.test(key))
+      .map(([room, record]) => record && typeof record === "object"
+        ? { room, ...record }
+        : { room, diamonds: record });
+  }
+
+  function checkSummary(result) {
+    const details = checkRecords(result?.details);
+    const roomRecords = checkRecords(result?.rooms);
+    const amountKeys = ["total_diamonds", "total_diamond", "diamond_total", "diamonds", "diamond"];
+    let diamonds = checkNumber(result, amountKeys);
+    if (diamonds === null && result?.summary) diamonds = checkNumber(result.summary, amountKeys);
+    const perRecord = (record) => {
+      const amount = checkNumber(record, amountKeys)
+        ?? checkNumber(record?.stats, amountKeys)
+        ?? checkNumber(record?.summary, amountKeys);
+      if (amount !== null) return amount;
+      const value = checkNumber(record, ["diamond_value", "gift_diamonds"]);
+      const count = checkNumber(record, ["count", "repeat_count", "quantity"]);
+      return value !== null ? value * (count || 1) : null;
+    };
+    if (diamonds === null) {
+      const amounts = details.map(perRecord).filter((value) => value !== null);
+      if (amounts.length) diamonds = amounts.reduce((sum, value) => sum + value, 0);
+    }
+    if (diamonds === null) {
+      const amounts = roomRecords.map(perRecord).filter((value) => value !== null);
+      if (amounts.length) diamonds = amounts.reduce((sum, value) => sum + value, 0);
+    }
+    const rooms = new Map();
+    roomRecords.forEach((record, index) => {
+      const name = checkRoomLabel(record) || Object.entries(record || {})
+        .filter(([key, value]) => /room|name|unique|nick|user|id/i.test(key) && ["string", "number"].includes(typeof value))
+        .map(([key, value]) => `${key}: ${value}`).slice(0, 2).join(" · ") || `Room ${index + 1}`;
+      rooms.set(name, { name, diamonds: perRecord(record) });
+    });
+    details.forEach((record) => {
+      const name = checkRoomLabel(record, false);
+      if (!name) return;
+      const amount = perRecord(record);
+      const existing = rooms.get(name);
+      if (!existing || (existing.diamonds === null && amount !== null)) {
+        rooms.set(name, { name, diamonds: amount });
+      }
+    });
+    return { diamonds, rooms: [...rooms.values()], detailCount: details.length };
+  }
+
+  function userCheckHTML(user) {
+    const result = userCheckResults.get(String(user.id));
+    const summary = result ? checkSummary(result) : null;
+    return `<section class="uc-check">
+      <div class="uc-check-head">
+        <div><b>${ic("search")}Dữ liệu check user</b><small>Tra kim cương và các room ghi nhận được</small></div>
+        <button class="btn sm" data-act="check-user">${ic("search")}${result ? "Kiểm tra lại" : "Check user"}</button>
+      </div>
+      ${summary ? `<div class="uc-check-result">
+        <div class="uc-check-diamonds">${ic("gem")}<span>Tổng kim cương</span><b>${summary.diamonds === null ? "Chưa có dữ liệu" : `${fmt(summary.diamonds)} KC`}</b></div>
+        <details class="uc-check-rooms" open><summary>Chi tiết room (${summary.rooms.length})</summary>
+          ${summary.rooms.length
+            ? `<div class="uc-check-room-list">${summary.rooms.map((room) => `<div class="uc-check-room"><span>${esc(room.name)}</span>${room.diamonds === null ? "" : `<b>${fmt(room.diamonds)} KC</b>`}</div>`).join("")}</div>`
+            : `<small class="muted">API không trả tên room hoặc dữ liệu chi tiết.</small>`}
+        </details>
+      </div>` : ""}
+    </section>`;
   }
 
   function cardHTML(u, d) {
@@ -1071,20 +1214,20 @@
       </div>
       <div class="uc-badges">${badgesHTML(u, true) || `<span class="muted small">Không có huy hiệu</span>`}</div>
       <div class="uc-user-state">${blockHTML(ucard._ctx && ucard._ctx.roomUid, u)}</div>
+      ${userCheckHTML(u)}
       ${body}
       <div class="uc-actions">
         ${blockButtonHTML(ucard._ctx && ucard._ctx.roomUid, u)}
-        <button class="btn sm" data-act="filter">${ic("filter")}Lọc bình luận</button>
         <button class="btn sm" data-act="copy">${ic("copy")}Copy @id</button>
         ${trustedUser(u.id) ? "" : `<button class="btn sm family-action" data-act="trust-family">${ic("heart")}Đánh dấu người nhà</button>`}
       </div>`;
   }
 
-  async function openUserCard(roomUid, u, anchor, eventKind = "") {
+  async function openUserCard(roomUid, u, anchor) {
     if (!u || !u.id) return;
     observeUser(u);
     const seq = ++ucardSeq;
-    ucard._ctx = { roomUid, u, data: undefined, eventKind };
+    ucard._ctx = { roomUid, u, data: undefined, anchor };
     ucard.innerHTML = cardHTML(u, undefined);
     ucard.hidden = false;
     placeCard(anchor);
@@ -1115,6 +1258,35 @@
       catch (_) { prompt("Copy:", "@" + ctx.u.unique_id); }
     } else if (act === "block" || act === "unblock") {
       moderateUser(ctx.roomUid, ctx.u, e.target.closest("button"), act);
+    } else if (act === "check-user") {
+      const button = e.target.closest("button");
+      const previous = button.innerHTML;
+      button.disabled = true;
+      button.textContent = "Đang kiểm tra…";
+      try {
+        const data = await api("POST", `/api/user-history/${enc(ctx.u.id)}/check`, {
+          unique_id: ctx.u.unique_id || "", nickname: ctx.u.nickname || "",
+        });
+        if (!data.check || typeof data.check !== "object") throw new Error("API không trả dữ liệu check user hợp lệ.");
+        userCheckResults.set(String(ctx.u.id), data.check);
+        const profile = data.check.profile;
+        if (profile?.country) {
+          const current = userHistoryCache.get(String(ctx.u.id)) || { id: String(ctx.u.id) };
+          cacheUserHistory({ ...current, ...profile, id: String(ctx.u.id) });
+        }
+        if (ucard._ctx === ctx) {
+          ucard.innerHTML = cardHTML(ctx.u, ctx.data);
+          placeCard(ctx.anchor);
+        }
+        const summary = checkSummary(data.check);
+        toast(`Check xong @${ctx.u.unique_id || ctx.u.id}: ${summary.diamonds === null ? "chưa có số KC" : `${fmt(summary.diamonds)} KC`} · ${summary.rooms.length} room.`, "ok");
+      } catch (err) {
+        toast(err.message, "err");
+        if (button.isConnected) {
+          button.disabled = false;
+          button.innerHTML = previous;
+        }
+      }
     } else if (act === "trust-family") {
       try {
         const data = await api("POST", "/api/trusted-users", {
@@ -1126,17 +1298,6 @@
         if (ucard._ctx === ctx) ucard.innerHTML = cardHTML(ctx.u, ctx.data);
         toast("Đã lưu ID vào danh sách tin cậy", "ok", 2500);
       } catch (err) { toast(err.message, "err"); }
-    } else if (act === "filter") {
-      if (ui.active === SPECIAL_UID) {
-        const isChat = ["comment", "gift", "system"].includes(ctx.eventKind);
-        const input = $(isChat ? "specialChatSearch" : "specialEventSearch");
-        input.value = ctx.u.unique_id || ctx.u.nickname;
-        refilterSpecial(isChat ? "specialChatFeed" : "specialEventFeed", isChat, isChat ? special.chatFilters : special.eventFilters);
-      } else {
-        if (ui.active !== ctx.roomUid) switchTo(ctx.roomUid);
-        $("search").value = ctx.u.unique_id; ui.search = String(ctx.u.unique_id).toLowerCase(); refilter();
-      }
-      closeUserCard();
     }
   });
   document.addEventListener("click", (e) => {
@@ -1146,13 +1307,16 @@
       let u = li && li._user, room = ui.active === SPECIAL_UID ? li?.dataset.room : ui.active;
       if (!u && li && li.dataset.i !== undefined) { const it = topItems(cur())[+li.dataset.i]; u = it && it.user; }
       const tile = trg.closest(".tile"); if (tile) room = tile.dataset.room;
-      if (u && room) { e.stopPropagation(); openUserCard(room, u, trg, li?.dataset.kind || ""); }
+      if (u && room) { e.stopPropagation(); openUserCard(room, u, trg); }
       return;
     }
     if (!ucard.hidden && !e.target.closest("#userCard")) closeUserCard();
   });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeUserCard(); });
-  window.addEventListener("resize", () => { if (!ucard.hidden) closeUserCard(); });
+  window.addEventListener("resize", () => {
+    if (!ucard.hidden) closeUserCard();
+    renderTrustedUsers();
+  });
 
   // ------------------------------------------------------------ video players
   const canPlay = () => window.mpegts && mpegts.isSupported();

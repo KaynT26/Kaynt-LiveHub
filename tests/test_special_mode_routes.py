@@ -99,6 +99,18 @@ class SpecialModeRouteTests(unittest.TestCase):
         self.assertIn("unknown", response.get_json()["error"])
         self.assertEqual(store.get()["special_rooms"], [])
 
+    def test_user_history_route_applies_country_and_family_filters(self) -> None:
+        store.record_seen_user({"id": "12345", "unique_id": "person"})
+        store.update_seen_user("12345", {"country": "VN"})
+        store.record_seen_user({"id": "67890", "unique_id": "other"})
+        store.save_trusted_user({"id": "12345"})
+
+        response = self.client.get("/api/user-history?country=known&family=only")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["total"], 1)
+        self.assertEqual([user["id"] for user in response.get_json()["users"]], ["12345"])
+
     def test_country_lookup_uses_new_route_then_legacy_alias_and_saves_country(self) -> None:
         store.record_seen_user({"id": "98765", "unique_id": "person", "nickname": "Person"})
         not_found = Mock(status_code=404, is_error=True)

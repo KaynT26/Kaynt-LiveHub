@@ -242,14 +242,25 @@ def user_history(user_id: str = "") -> Dict[str, Any] | None:
     return history.get(str(user_id)) if user_id else history
 
 
-def search_user_history(query: str = "", offset: int = 0, limit: int = 100) -> tuple[List[Dict[str, Any]], int]:
+def search_user_history(
+    query: str = "", offset: int = 0, limit: int = 100,
+    country: str = "all", family: str = "all",
+) -> tuple[List[Dict[str, Any]], int]:
     q = str(query or "").strip().lower().lstrip("@")
-    users = list(user_history().values())
+    data = get()
+    users = list(data.get("user_history", {}).values())
     if q:
         users = [
             user for user in users
             if q in " ".join(str(user.get(key) or "") for key in ("id", "unique_id", "nickname", "country")).lower()
         ]
+    if country == "known":
+        users = [user for user in users if user.get("country")]
+    elif country == "unknown":
+        users = [user for user in users if not user.get("country")]
+    if family == "only":
+        trusted_ids = {str(user.get("id") or "") for user in data.get("trusted_users", [])}
+        users = [user for user in users if str(user.get("id") or "") in trusted_ids]
     users.sort(key=lambda user: float(user.get("first_seen") or 0), reverse=True)
     return users[offset:offset + limit], len(users)
 

@@ -371,12 +371,16 @@ def _special_public() -> dict:
 @app.get("/api/user-history")
 def api_user_history_list():
     query = request.args.get("q", "")
+    country = request.args.get("country", "all")
+    family = request.args.get("family", "all")
+    if country not in ("all", "known", "unknown") or family not in ("all", "only"):
+        return jsonify({"ok": False, "error": "Bộ lọc lịch sử không hợp lệ"}), 400
     try:
         offset = max(0, int(request.args.get("offset", "0")))
         limit = min(200, max(1, int(request.args.get("limit", "100"))))
     except ValueError:
         return jsonify({"ok": False, "error": "Phân trang không hợp lệ"}), 400
-    users, total = store.search_user_history(query, offset, limit)
+    users, total = store.search_user_history(query, offset, limit, country, family)
     return jsonify({"ok": True, "users": users, "total": total, "offset": offset, "limit": limit})
 
 

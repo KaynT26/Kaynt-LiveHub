@@ -76,6 +76,21 @@ class SpecialModeStoreTests(unittest.TestCase):
         self.assertEqual(trusted["unique_id"], "person")
         self.assertEqual(trusted["country"], "VN")
 
+    def test_user_history_filters_by_country_and_family(self) -> None:
+        store.record_seen_user({"id": "12345", "unique_id": "person"})
+        store.update_seen_user("12345", {"country": "VN"})
+        store.record_seen_user({"id": "67890", "unique_id": "other"})
+        store.save_trusted_user({"id": "12345"})
+
+        users, total = store.search_user_history(country="known", family="only")
+
+        self.assertEqual(total, 1)
+        self.assertEqual([user["id"] for user in users], ["12345"])
+
+        users, total = store.search_user_history(country="unknown")
+        self.assertEqual(total, 1)
+        self.assertEqual([user["id"] for user in users], ["67890"])
+
 
 if __name__ == "__main__":
     unittest.main()
