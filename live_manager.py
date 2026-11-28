@@ -16,7 +16,7 @@ import threading
 import time
 from collections import Counter, deque
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import httpx
 import store
@@ -1105,14 +1105,13 @@ class LiveHub:
     # -------------------------------------------------- phòng đã lưu
     def _restore(self) -> None:
         """Nạp lại các phòng đã lưu (data/settings.json). Tự kết nối nếu bật 'autostart'."""
-        cfg = store.get()
-        for r in cfg["rooms"][:MAX_ROOMS]:
+        for r in store.rooms()[:MAX_ROOMS]:
             try:
                 uid = parse_username(r.get("unique_id", ""))
             except ValueError:
                 continue
             self.sessions[uid] = LiveSession(self, uid, bool(r.get("auto_reconnect", True)))
-        if cfg.get("autostart") and self.sessions:
+        if store.get_value("autostart", True) and self.sessions:
             self.start_all()
 
     # -------------------------------------------------- broadcast
@@ -1148,11 +1147,15 @@ class LiveHub:
             raise KeyError(f"Không có phòng @{uid}")
         return s
 
+    def room_names(self) -> Set[str]:
+        with self._lock:
+            return set(self.sessions)
+
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
             sessions = list(self.sessions.values())
         return {"rooms": [s.snapshot() for s in sessions],
-                "autostart": bool(store.get().get("autostart")), "starting_all": self._starting_all,
+                "autostart": bool(store.get_value("autostart", True)), "starting_all": self._starting_all,
                 "max_rooms": MAX_ROOMS, "session": session_public(), "sign": sign_public()}
 
     def stream_url(self, uid: str, quality: str) -> Optional[str]:

@@ -73,6 +73,13 @@ def get() -> Dict[str, Any]:
         return copy.deepcopy(_data)
 
 
+def get_value(key: str, default: Any = None) -> Any:
+    with _lock:
+        if not _data:
+            load()
+        return copy.deepcopy(_data.get(key, default))
+
+
 def update(fn: Callable[[Dict[str, Any]], None]) -> Dict[str, Any]:
     """Sửa cấu hình trong lock rồi ghi file (ghi file tạm rồi đổi tên để không hỏng file khi mất điện)."""
     with _lock:
@@ -93,7 +100,7 @@ def _write_locked() -> None:
 
 # ----------------------------------------------------------------- phòng
 def rooms() -> List[Dict[str, Any]]:
-    return get()["rooms"]
+    return get_value("rooms", [])
 
 
 def save_room(uid: str, auto_reconnect: bool, auto_record: bool) -> None:
@@ -405,7 +412,7 @@ def _env(k: str) -> str:
 
 
 def effective_session() -> Dict[str, Any]:
-    s = get()["session"]
+    s = get_value("session", DEFAULTS["session"])
     ui_sid = (s.get("sessionid") or "").strip()
     sid = ui_sid or _env("TIKTOK_SESSIONID")
     idc = (s.get("target_idc") or "").strip() or _env("TIKTOK_TARGET_IDC")
@@ -414,11 +421,11 @@ def effective_session() -> Dict[str, Any]:
 
 
 def effective_sign_key() -> str:
-    return (get().get("sign_api_key") or "").strip() or _env("SIGN_API_KEY")
+    return (get_value("sign_api_key", "") or "").strip() or _env("SIGN_API_KEY")
 
 
 def effective_password() -> str:
-    return (get().get("access_password") or "").strip() or _env("ACCESS_PASSWORD")
+    return (get_value("access_password", "") or "").strip() or _env("ACCESS_PASSWORD")
 
 
 def _set_env(k: str, v: str) -> None:

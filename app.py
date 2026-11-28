@@ -525,20 +525,20 @@ def api_unblock_user(uid: str):
 
 
 def _special_public() -> dict:
-    cfg = store.get()
     available_rooms = {
         str(room.get("unique_id") or "").strip().lower()
-        for room in cfg.get("rooms", [])
+        for room in store.rooms()
     }
-    configured_colors = cfg.get("room_colors")
+    configured_colors = store.get_value("room_colors", {})
     if not isinstance(configured_colors, dict):
         configured_colors = {}
+    configured_rooms = store.get_value("special_rooms", [])
     selected_rooms = []
-    for value in cfg.get("special_rooms", []):
+    for value in configured_rooms:
         room_uid = str(value or "").strip().lower()
         if room_uid in available_rooms and room_uid not in selected_rooms:
             selected_rooms.append(room_uid)
-    if selected_rooms != cfg.get("special_rooms", []):
+    if selected_rooms != configured_rooms:
         store.set_special_rooms(selected_rooms)
     return {
         "rooms": selected_rooms,
@@ -547,8 +547,8 @@ def _special_public() -> dict:
             for room_uid, color in configured_colors.items()
             if str(room_uid).lower() in available_rooms
         },
-        "trusted_users": cfg.get("trusted_users", []),
-        "blocked_users": cfg.get("blocked_users", {}),
+        "trusted_users": store.get_value("trusted_users", []),
+        "blocked_users": store.get_value("blocked_users", {}),
     }
 
 
@@ -685,7 +685,7 @@ def api_special_mode_post():
     room_uids = _body().get("rooms")
     if not isinstance(room_uids, list) or any(not isinstance(uid, str) for uid in room_uids):
         return jsonify({"ok": False, "error": "Danh sách room không hợp lệ"}), 400
-    available = {str(room.get("unique_id", "")).lower() for room in hub.snapshot().get("rooms", [])}
+    available = hub.room_names()
     requested = list(dict.fromkeys(uid.strip().lower() for uid in room_uids if uid.strip()))
     unknown = [uid for uid in requested if uid not in available]
     if unknown:
@@ -895,7 +895,7 @@ def api_shutdown():
 
 @app.get("/api/ping")
 def api_ping():
-    return jsonify({"ok": True, "rooms": len(hub.sessions), "autostart": bool(store.get().get("autostart"))})
+    return jsonify({"ok": True, "rooms": len(hub.sessions), "autostart": bool(store.get_value("autostart", True))})
 
 
 @app.get("/api/events")
@@ -996,9 +996,9 @@ if __name__ == "__main__":
             if store.effective_session()["sid"]:
                 print("  ⚠ Đang cấu hình sessionid – RẤT NÊN đặt mật khẩu truy cập trong Cài đặt")
         print("  • Máy khác không vào được? Bấm \"Mở tường lửa cho WiFi\" trong cửa sổ Kaynt LiveHub")
-    saved = len(store.get()["rooms"])
+    saved = len(store.rooms())
     if saved:
-        print(f"  • Đã nạp {saved} phòng đã lưu" + (" – đang tự kết nối…" if store.get().get("autostart") else ""))
+        print(f"  • Đã nạp {saved} phòng đã lưu" + (" – đang tự kết nối…" if store.get_value("autostart", True) else ""))
     print(flush=True)
     try:
         app.run(host=HOST, port=PORT, threaded=True, debug=False, use_reloader=False)

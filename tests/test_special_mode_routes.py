@@ -183,7 +183,10 @@ class SpecialModeRouteTests(unittest.TestCase):
         run_call.assert_called_once()
 
     def test_room_selection_rejects_rooms_not_in_livehub(self) -> None:
-        with patch.object(web.hub, "snapshot", return_value={"rooms": [{"unique_id": "alpha"}]}):
+        with (
+            patch.object(web.hub, "room_names", return_value={"alpha"}),
+            patch.object(web.hub, "snapshot", side_effect=AssertionError("Room selection must not build a full snapshot")),
+        ):
             response = self.client.post("/api/special-mode", json={"rooms": ["alpha", "unknown"]})
 
         self.assertEqual(response.status_code, 400)

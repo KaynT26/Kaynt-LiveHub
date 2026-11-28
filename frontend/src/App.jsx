@@ -591,6 +591,7 @@ function DashboardApp() {
   const familyBlockResolver = useRef(null);
   const historyQueryRef = useRef(historySearch);
   const historyMoreRef = useRef(false);
+  const specialSelectionRequest = useRef(0);
 
   const updateResumeQueue = useCallback((uniqueId, choice) => {
     setResumeQueue((current) => {
@@ -867,9 +868,14 @@ function DashboardApp() {
   async function signOut() {
     setBusyAction("logout");
     try {
+      const currentAuth = await api("/api/auth");
+      if (!currentAuth.authenticated) {
+        window.location.assign("/login");
+        return;
+      }
       await api("/api/logout", {
         method: "POST",
-        body: JSON.stringify({ csrf_token: auth.csrfToken }),
+        body: JSON.stringify({ csrf_token: currentAuth.csrf_token }),
       });
       window.location.assign("/login");
     } catch (err) {
@@ -964,13 +970,22 @@ function DashboardApp() {
     const roomsNext = special.rooms.includes(roomUid.toLowerCase())
       ? special.rooms.filter((name) => name !== roomUid.toLowerCase())
       : [...special.rooms, roomUid.toLowerCase()];
+    const requestId = ++specialSelectionRequest.current;
+    setSpecial((current) => ({ ...current, rooms: roomsNext }));
     try {
       const result = await api("/api/special-mode", {
         method: "POST", body: JSON.stringify({ rooms: roomsNext }),
       });
-      setSpecial(result);
+      if (requestId === specialSelectionRequest.current) setSpecial(result);
     } catch (err) {
       notify(err.message, true);
+      if (requestId === specialSelectionRequest.current) {
+        try {
+          setSpecial(await api("/api/special-mode"));
+        } catch (refreshError) {
+          notify(refreshError.message, true);
+        }
+      }
     }
   }
 
