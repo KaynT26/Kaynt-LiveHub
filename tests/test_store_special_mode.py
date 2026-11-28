@@ -31,6 +31,15 @@ class SpecialModeStoreTests(unittest.TestCase):
 
         self.assertEqual(store.get()["special_rooms"], ["second"])
 
+    def test_room_label_color_is_normalized_and_removed_with_room(self) -> None:
+        store.set_room_color(" Creator ", "#AABBCC")
+
+        self.assertEqual(store.get()["room_colors"], {"creator": "#aabbcc"})
+
+        store.forget_room("CREATOR")
+
+        self.assertEqual(store.get()["room_colors"], {})
+
     def test_trusted_user_and_block_status_are_persisted(self) -> None:
         store.save_trusted_user({
             "id": "12345", "nickname": "Person", "unique_id": "@person",

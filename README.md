@@ -27,6 +27,7 @@ Mở `http://localhost:5173`. Vite chuyển `/api`, `/video` và WebSocket sang 
 - **Biểu đồ diễn biến** (mỗi 10 giây một điểm, giữ 1 giờ): người xem, bình luận, tim, kim cương.
 - **Top tặng quà / Top bình luận**.
 - **Tự kết nối lại** khi rớt mạng (tối đa 5 lần, giãn cách 5→30 s); dừng hẳn khi live kết thúc.
+- Phiên trước hoạt động dưới 10 phút được tự động ghép; nếu lâu hơn, LiveHub hỏi **Ghép phiên cũ** hoặc **Tạo phiên mới**.
 - Mọi sự kiện được ghi vào `logs/<username>_<thời gian>.jsonl` để phân tích sau.
 
 ## Chạy trên Windows
@@ -35,7 +36,7 @@ Mở `http://localhost:5173`. Vite chuyển `/api`, `/video` và WebSocket sang 
 
 - Tab **Điều khiển**: bấm **▶ Bắt đầu** để chạy app (tự mở trình duyệt), **■ Dừng** để tắt gọn (ngắt các phòng). Có nhật ký, nút mở thư mục log, tạo lối tắt Desktop.
 - Tab **Phòng**: thêm / xoá phòng, *Kết nối / Dừng tất cả*. Danh sách phòng được **ghi nhớ** (`data/settings.json`); khi TikTok phát `ConnectEvent`, room ID server trả về cũng được lưu vào cấu hình phòng đó.
-- Tab **Cài đặt**: **sessionid** (+ tt-target-idc, chế độ dùng, ô đồng ý), **API key Euler Stream**, **mật khẩu truy cập qua WiFi**, tuỳ chọn khởi động (tự kết nối phòng đã lưu, tự mở trình duyệt, tự bắt đầu khi mở cửa sổ). Giá trị ở đây được ưu tiên hơn `.env`.
+- Tab **Cài đặt**: **sessionid** (+ tt-target-idc, chế độ dùng), **API key Euler Stream**, **mật khẩu truy cập qua WiFi**, tuỳ chọn khởi động (tự kết nối phòng đã lưu, tự mở trình duyệt, tự bắt đầu khi mở cửa sổ). Giá trị ở đây được ưu tiên hơn `.env`.
 - Đóng cửa sổ khi app đang chạy → thu xuống **khay hệ thống**; chuột phải biểu tượng → *Thoát* để tắt hẳn.
 
 Lần đầu `LiveHub.bat` tự tạo `.venv` (Python 3.11) và cài thư viện (PySide6 ~200 MB nên hơi lâu).
@@ -180,12 +181,11 @@ Khi block user, LiveHub ưu tiên numeric ID đã lưu theo `unique_id`. Nếu b
 
 1. Mở Chrome đã đăng nhập tiktok.com → F12 → **Application → Cookies → https://www.tiktok.com**.
 2. Copy `sessionid` → `TIKTOK_SESSIONID`, `tt-target-idc` → `TIKTOK_TARGET_IDC`.
-3. Bỏ `#` ở dòng `WHITELIST_AUTHENTICATED_SESSION_ID_HOST=api.eulerstream.com` (bắt buộc – xem cảnh báo bên dưới).
-4. Bấm nút **sessionid** trên thanh trên cùng để tải lại cấu hình (không cần tắt app), rồi **Kết nối lại** phòng cần xem.
+3. Bấm nút **sessionid** trên thanh trên cùng để tải lại cấu hình (không cần tắt app), rồi **Kết nối lại** phòng cần xem.
 
 `TIKTOK_SESSION_MODE`: `auto` (mặc định – chỉ dùng khi phòng bị giới hạn độ tuổi), `always`, `off`. Phòng đang dùng sessionid có biểu tượng 🔐 trên tab.
 
-> ⚠ TikTokLive gửi sessionid tới máy chủ ký **Euler Stream** để ký kết nối. sessionid cho toàn quyền truy cập tài khoản → nên dùng **tài khoản phụ**, không commit `.env`, và nhớ đặt `ACCESS_PASSWORD` khi mở app qua WiFi. sessionid hết hạn khi đăng xuất khỏi trình duyệt.
+TikTokLive chỉ kết nối phiên live và nhận sự kiện; nó không được cấu hình với session ID. Khi cần, LiveHub gửi cookie trong request HTTP riêng tới TikTok để lấy room-info và link phát. Cookie không được gửi tới máy chủ ký Euler Stream. Session ID cho quyền truy cập tài khoản: chỉ dùng nếu bạn chấp nhận rủi ro này, không commit `.env`, và đặt `ACCESS_PASSWORD` khi mở app qua WiFi.
 
 ### Biến khác
 
@@ -198,8 +198,6 @@ Khi block user, LiveHub ưu tiên numeric ID đã lưu theo `unique_id`. Nếu b
 | `SECRET_KEY` | Khoá bí mật ký cookie đăng nhập; tạo bằng `python -c "import secrets; print(secrets.token_hex(32))"` và giữ kín, ổn định trên VPS. |
 | `SESSION_COOKIE_SECURE` | Đặt `true` nếu truy cập qua HTTPS để cookie chỉ được gửi trên kết nối bảo mật. |
 | `MAX_ROOMS` | Số phòng tối đa theo dõi cùng lúc (mặc định `12`). |
-| `RESUME_AUTO_MINUTES` | Kết nối lại khi phòng mới ngừng hoạt động ≤ số phút này → tự nối tiếp phiên cũ (mặc định `60`). |
-| `RESUME_ASK_MINUTES` | Lâu hơn mốc trên → hiện hộp thoại hỏi có đồng bộ phiên cũ không. `0` (mặc định) = luôn hỏi; đặt số phút để quá mốc đó tự tạo phiên mới. |
 
 ## Cấu trúc
 

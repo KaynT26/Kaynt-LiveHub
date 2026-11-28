@@ -9,6 +9,7 @@ from __future__ import annotations
 import atexit
 import hmac
 import logging
+import math
 import os
 import queue
 import secrets
@@ -27,7 +28,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ENV_FILE = os.path.join(BASE_DIR, ".env")
 RELOADABLE_KEYS = ("TIKTOK_SESSIONID", "TIKTOK_TARGET_IDC", "TIKTOK_SESSION_MODE",
-                   "WHITELIST_AUTHENTICATED_SESSION_ID_HOST", "SIGN_API_KEY", "SIGN_API_URL",
+                   "SIGN_API_KEY", "SIGN_API_URL",
                    "ACCESS_PASSWORD", "TIKTOK_PROXY", "KAYNT_API_URL", "KAYNT_KEY",
                    "KAYNT_DEVICE_ID")
 load_dotenv(ENV_FILE)  # đọc .env trước khi import live_manager (MAX_ROOMS, SIGN_API_KEY, sessionid…)
@@ -325,19 +326,26 @@ def _euler_numeric_user_id(unique_id: str) -> str:
     return user_id
 
 
-def _kaynt_check_user(unique_id: str, include_profile: bool = True) -> dict:
+def _kaynt_check_user(
+    unique_id: str,
+    include_profile: bool = True,
+    from_time: Optional[int] = None,
+    to_time: Optional[int] = None,
+) -> dict:
+    payload = {
+        "unique_id": unique_id,
+        "include_profile": include_profile,
+    }
+    if from_time is not None:
+        payload["from_time"] = from_time
+    if to_time is not None:
+        payload["to_time"] = to_time
     try:
-        return _kaynt_post("/api/check-user/api-key", {
-            "unique_id": unique_id,
-            "include_profile": include_profile,
-        })
+        return _kaynt_post("/api/check-user/api-key", payload)
     except KayntApiError as ex:
         if ex.status_code != 404:
             raise
-        return _kaynt_post("/api/special-user-check/api-key", {
-            "unique_id": unique_id,
-            "include_profile": include_profile,
-        })
+        return _kaynt_post("/api/special-user-check/api-key", payload)
 
 
 def _choice(b: dict) -> str:
@@ -518,8 +526,27 @@ def api_unblock_user(uid: str):
 
 def _special_public() -> dict:
     cfg = store.get()
+    available_rooms = {
+        str(room.get("unique_id") or "").strip().lower()
+        for room in cfg.get("rooms", [])
+    }
+    configured_colors = cfg.get("room_colors")
+    if not isinstance(configured_colors, dict):
+        configured_colors = {}
+    selected_rooms = []
+    for value in cfg.get("special_rooms", []):
+        room_uid = str(value or "").strip().lower()
+        if room_uid in available_rooms and room_uid not in selected_rooms:
+            selected_rooms.append(room_uid)
+    if selected_rooms != cfg.get("special_rooms", []):
+        store.set_special_rooms(selected_rooms)
     return {
-        "rooms": cfg.get("special_rooms", []),
+        "rooms": selected_rooms,
+        "room_colors": {
+            str(room_uid).lower(): color
+            for room_uid, color in configured_colors.items()
+            if str(room_uid).lower() in available_rooms
+        },
         "trusted_users": cfg.get("trusted_users", []),
         "blocked_users": cfg.get("blocked_users", {}),
     }
@@ -602,12 +629,38 @@ def api_user_history_check(user_id: str):
     unique_id = str(body.get("unique_id") or (user or {}).get("unique_id") or "").strip().lstrip("@")
     if not unique_id:
         return jsonify({"ok": False, "error": "Thiếu unique_id của user"}), 400
+    def optional_timestamp_ms(field: str) -> Optional[int]:
+        value = body.get(field)
+        if value is None or value == "":
+            return None
+        if isinstance(value, bool):
+            raise ValueError(f"{field} phải là timestamp milliseconds hợp lệ")
+        try:
+            timestamp = float(value)
+        except (TypeError, ValueError) as ex:
+            raise ValueError(f"{field} phải là timestamp milliseconds hợp lệ") from ex
+        if not math.isfinite(timestamp) or not timestamp.is_integer():
+            raise ValueError(f"{field} phải là timestamp milliseconds hợp lệ")
+        return int(timestamp)
+
+    try:
+        from_time = optional_timestamp_ms("from_time")
+        to_time = optional_timestamp_ms("to_time")
+    except ValueError as ex:
+        return jsonify({"ok": False, "error": str(ex)}), 400
+    if from_time is not None and to_time is not None and from_time > to_time:
+        return jsonify({"ok": False, "error": "from_time phải nhỏ hơn hoặc bằng to_time"}), 400
     if user is None:
         store.record_seen_user({"id": user_id, "unique_id": unique_id, "nickname": body.get("nickname") or ""})
     else:
         store.update_seen_user(user_id, {"unique_id": unique_id})
     try:
-        result = _kaynt_check_user(unique_id, include_profile=not bool((user or {}).get("country")))
+        result = _kaynt_check_user(
+            unique_id,
+            include_profile=not bool((user or {}).get("country")),
+            from_time=from_time,
+            to_time=to_time,
+        )
     except KayntApiError as ex:
         return jsonify({"ok": False, "error": str(ex)}), ex.status_code
     profile = result.get("profile") if isinstance(result.get("profile"), dict) else {}
@@ -638,6 +691,22 @@ def api_special_mode_post():
     if unknown:
         return jsonify({"ok": False, "error": "Room không còn trong danh sách: " + ", ".join(unknown)}), 400
     store.set_special_rooms(requested)
+    return jsonify({"ok": True, **_special_public()})
+
+
+@app.post("/api/rooms/<uid>/label-color")
+def api_room_label_color(uid: str):
+    normalized_uid = uid.strip().lower()
+    available = {
+        str(room.get("unique_id") or "").strip().lower()
+        for room in store.get().get("rooms", [])
+    }
+    if normalized_uid not in available:
+        return jsonify({"ok": False, "error": "Room không còn trong danh sách"}), 404
+    color = str(_body().get("color") or "").strip().lower()
+    if len(color) != 7 or color[0] != "#" or any(char not in "0123456789abcdef" for char in color[1:]):
+        return jsonify({"ok": False, "error": "Mã màu không hợp lệ"}), 400
+    store.set_room_color(normalized_uid, color)
     return jsonify({"ok": True, **_special_public()})
 
 
@@ -768,7 +837,6 @@ def _settings_public() -> dict:
             **sess,
             "target_idc": (s.get("target_idc") or "").strip() or ("" if sess.get("source") == "ui" else os.environ.get("TIKTOK_TARGET_IDC", "")),
             "mode_ui": s.get("mode") or "auto",
-            "consent": bool(s.get("consent")),
             "ui_set": bool((s.get("sessionid") or "").strip()),
         },
         "sign": {**sign_public(), "ui_set": bool((cfg.get("sign_api_key") or "").strip())},

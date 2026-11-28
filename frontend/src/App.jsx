@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, Ban, Check, ChevronLeft, CircleHelp, Eye, Grid2X2, Heart,
+  Activity, Ban, Bell, Check, ChevronLeft, CircleHelp, Diamond, Eye, Grid2X2, Heart,
   LoaderCircle, LogOut, MessageCircle, Play, Plus, Radio, RefreshCw, Search, Shield,
-  Settings2, StopCircle, Video, X,
+  Settings2, StopCircle, Trash2, Video, X,
 } from "lucide-react";
 import ReactCountryFlag from "react-country-flag";
 import { Virtuoso } from "react-virtuoso";
@@ -21,6 +21,13 @@ const EVENT_FILTERS = [
 ];
 const GIFT_LEVEL_TIERS = [1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50];
 const TEAM_LEVEL_TIERS = [1, 10, 20, 30, 40, 50];
+const KAYNT_DATE_PRESETS = [
+  { key: "3d", label: "3 ngày", days: 2 },
+  { key: "7d", label: "7 ngày", days: 6 },
+  { key: "14d", label: "2 tuần", days: 13 },
+  { key: "1m", label: "1 tháng", months: 1 },
+  { key: "3m", label: "3 tháng", months: 3 },
+];
 const GIFT_LEVEL_ICONS = {
   1: "https://p16-webcast.tiktokcdn.com/webcast-va/grade_badge_icon_lite_lv1_v1.png~tplv-obj.image",
   5: "https://p16-webcast.tiktokcdn.com/webcast-va/grade_badge_icon_lite_lv5_v1.png~tplv-obj.image",
@@ -62,6 +69,29 @@ function formatNumber(value) {
   return Number(value || 0).toLocaleString("vi-VN");
 }
 
+function vietnamDateString(date) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Ho_Chi_Minh",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date).map(({ type, value }) => [type, value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+function subtractCalendarRange(dateString, { days = 0, months = 0 }) {
+  const date = new Date(`${dateString}T00:00:00.000Z`);
+  const originalDay = date.getUTCDate();
+  if (months) {
+    date.setUTCDate(1);
+    date.setUTCMonth(date.getUTCMonth() - months);
+    const lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+    date.setUTCDate(Math.min(originalDay, lastDay));
+  }
+  date.setUTCDate(date.getUTCDate() - days);
+  return date.toISOString().slice(0, 10);
+}
+
 function levelTier(value, tiers) {
   const level = Number(value);
   return [...tiers].reverse().find((tier) => level >= tier) || tiers[0];
@@ -81,25 +111,51 @@ function eventText(event) {
   }
 }
 
-function eventMatchesFilter(event, filter) {
-  if (filter === "all") return true;
-  if (filter === "arrival") {
-    return event.kind === "join"
-      || event.kind === "leave"
-      || (event.kind === "barrage" && ["entrance", "fan_entrance", "enigma_entrance"].includes(event.sub))
-      || (event.kind === "system" && /vào|rời|ra khỏi/i.test(event.text || ""));
-  }
-  return event.kind === filter;
+function eventMatchesFilter(event, filters) {
+  if (!Array.isArray(filters) || filters.includes("all")) return true;
+  return filters.some((filter) => {
+    if (filter === "arrival") {
+      return event.kind === "join"
+        || event.kind === "leave"
+        || (event.kind === "barrage" && ["entrance", "fan_entrance", "enigma_entrance"].includes(event.sub))
+        || (event.kind === "system" && /vào|rời|ra khỏi/i.test(event.text || ""));
+    }
+    return event.kind === filter;
+  });
 }
 
 function FeedFilters({ value, onChange }) {
+  const selected = Array.isArray(value) ? value : ["all"];
+  const filterKeys = EVENT_FILTERS.filter(({ key }) => key !== "all").map(({ key }) => key);
+  const allSelected = selected.includes("all") || filterKeys.every((key) => selected.includes(key));
   return (
     <div className="feed-filters">
       {EVENT_FILTERS.map((filter) => (
-        <button key={filter.key} type="button" className={value === filter.key ? "is-active" : ""}
-          onClick={() => onChange(filter.key)}>{filter.label}</button>
+        <button key={filter.key} type="button"
+          className={(filter.key === "all" ? allSelected : selected.includes("all") || selected.includes(filter.key)) ? "is-active" : ""}
+          aria-pressed={filter.key === "all" ? allSelected : selected.includes("all") || selected.includes(filter.key)}
+          onClick={() => {
+            if (filter.key === "all") {
+              onChange(allSelected ? [] : ["all"]);
+            } else {
+              const current = selected.includes("all") ? filterKeys : selected;
+              onChange(current.includes(filter.key)
+                ? current.filter((key) => key !== filter.key)
+                : [...current, filter.key]);
+            }
+          }}>{filter.label}</button>
       ))}
     </div>
+  );
+}
+
+function AutoScrollToggle({ enabled, onChange }) {
+  return (
+    <button type="button" className="auto-scroll-toggle" role="switch"
+      aria-checked={enabled} onClick={() => onChange(!enabled)}>
+      <span className="auto-scroll-switch" aria-hidden="true"><i /></span>
+      <span>Tự cuộn</span>
+    </button>
   );
 }
 
@@ -214,7 +270,7 @@ function LoginPage() {
     <main className="login-shell">
       <section className="brand-panel" aria-label="Giới thiệu Kaynt LiveHub">
         <a className="brand" href="/" aria-label="Kaynt LiveHub">
-          <span className="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M8 6v20l17-10L8 6Z" /></svg></span>
+          <span className="brand-mark" aria-hidden="true"><img src="/kaynt-logo.png" alt="" /></span>
           <span><b>Kaynt</b><small>LIVEHUB</small></span>
         </a>
         <div className="showcase-content">
@@ -256,7 +312,7 @@ function LoginPage() {
       <section className="form-panel" aria-labelledby="login-title">
         <div className="form-wrap">
           <div className="mobile-brand">
-            <span className="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M8 6v20l17-10L8 6Z" /></svg></span>
+            <span className="brand-mark" aria-hidden="true"><img src="/kaynt-logo.png" alt="" /></span>
             <span><b>Kaynt</b><small>LIVEHUB</small></span>
           </div>
           <div className="form-heading">
@@ -321,7 +377,6 @@ function RoomCard({ room, active, selected, onOpen, onSelect, onViewUser }) {
       <RoomLiveFrame room={room} />
       <div className="room-metrics">
         <Metric icon={Eye} label="Đang xem" value={room.stats?.viewers} />
-        <Metric icon={MessageCircle} label="Bình luận" value={room.stats?.comments} />
         <Metric icon={Heart} label="Kim cương" value={room.stats?.diamonds} />
       </div>
       <div className="room-event-feed">
@@ -414,7 +469,9 @@ function VideoPlayer({ room, compact = false }) {
       </div>
       <div className="video-frame">
         {selectedQuality
-          ? compact ? <div className="portrait-video">{videoElement}</div> : videoElement
+          ? compact
+            ? <div className="portrait-video">{videoElement}</div>
+            : <div className="live-video-stage">{videoElement}</div>
           : <div className="video-placeholder"><Video size={26} /><span>Chưa có luồng video</span></div>}
         {error && <div className="video-error">{error}</div>}
       </div>
@@ -422,9 +479,83 @@ function VideoPlayer({ room, compact = false }) {
   );
 }
 
+function ResumeChoiceDialog({ roomUid, choice, remaining, busy, error, onChoose }) {
+  const stats = choice?.stats || {};
+  return (
+    <div className="resume-choice-backdrop" role="presentation">
+      <section className="resume-choice-dialog" role="dialog" aria-modal="true"
+        aria-labelledby="resume-choice-title" aria-describedby="resume-choice-description">
+        <span className="eyebrow">PHIÊN LIVE TRƯỚC ĐÓ</span>
+        <h2 id="resume-choice-title">Ghép dữ liệu phiên cũ?</h2>
+        <p id="resume-choice-description">
+          @{roomUid} có phiên trước hoạt động {choice?.gap_text || "trước đây"}. Chọn ghép dữ liệu cũ
+          hoặc bắt đầu phiên thống kê mới.
+        </p>
+        <div className="resume-choice-stats">
+          <span><b>{formatNumber(stats.comments)}</b><small>Bình luận</small></span>
+          <span><b>{formatNumber(stats.gifts)}</b><small>Quà</small></span>
+          <span><b>{formatNumber(stats.diamonds)}</b><small>Kim cương</small></span>
+          <span><b>{formatNumber(stats.likes)}</b><small>Lượt thích</small></span>
+        </div>
+        {remaining > 0 && <small className="resume-choice-remaining">Còn {remaining} room đang chờ chọn.</small>}
+        {error && <p className="resume-choice-error" role="alert">{error}</p>}
+        <div className="resume-choice-actions">
+          <button type="button" className="button button-muted" disabled={busy}
+            onClick={() => onChoose("new")}>
+            {busy ? <LoaderCircle size={14} className="spin" /> : <Plus size={14} />}
+            Tạo phiên mới
+          </button>
+          <button type="button" className="button button-primary" disabled={busy}
+            onClick={() => onChoose("resume")}>
+            {busy ? <LoaderCircle size={14} className="spin" /> : <Activity size={14} />}
+            Ghép phiên cũ
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function RoomDeleteDialog({ room, busy, onCancel, onConfirm }) {
+  const handleBackdropClick = (event) => {
+    if (event.target === event.currentTarget && !busy) onCancel();
+  };
+  const nickname = room.room?.nickname || `@${room.unique_id}`;
+  return (
+    <div className="room-delete-backdrop" role="presentation" onMouseDown={handleBackdropClick}>
+      <section className="room-delete-dialog" role="dialog" aria-modal="true"
+        aria-labelledby="room-delete-title" aria-describedby="room-delete-description">
+        <div className="room-delete-heading">
+          <span className="room-delete-icon"><Trash2 size={21} /></span>
+          <button type="button" className="room-delete-close" onClick={onCancel}
+            disabled={busy} aria-label="Đóng"><X size={16} /></button>
+        </div>
+        <span className="eyebrow">XÓA ROOM</span>
+        <h2 id="room-delete-title">Gỡ room khỏi LiveHub?</h2>
+        <p id="room-delete-description">
+          Room sẽ bị ngắt kết nối và bỏ khỏi danh sách quản lý. Lịch sử đã lưu vẫn được giữ lại.
+        </p>
+        <div className="room-delete-preview">
+          {room.room?.avatar
+            ? <img src={room.room.avatar} alt="" />
+            : <span>{nickname.slice(0, 1).toUpperCase()}</span>}
+          <div><b>{nickname}</b><small>@{room.unique_id}</small></div>
+        </div>
+        <div className="room-delete-actions">
+          <button type="button" className="button button-muted" onClick={onCancel} disabled={busy}>Hủy</button>
+          <button type="button" className="button button-danger" onClick={onConfirm} disabled={busy}>
+            {busy ? <LoaderCircle size={14} className="spin" /> : <Trash2 size={14} />}
+            Xóa room
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
 function DashboardApp() {
   const [rooms, setRooms] = useState([]);
-  const [special, setSpecial] = useState({ rooms: [], blocked_users: {}, trusted_users: [] });
+  const [special, setSpecial] = useState({ rooms: [], room_colors: {}, blocked_users: {}, trusted_users: [] });
   const [auth, setAuth] = useState({ required: false, authenticated: false, csrfToken: "" });
   const [activeRoom, setActiveRoom] = useState("");
   const [page, setPage] = useState("rooms");
@@ -443,6 +574,8 @@ function DashboardApp() {
   const [historyMoreBusy, setHistoryMoreBusy] = useState(false);
   const [busyAction, setBusyAction] = useState("");
   const [profile, setProfile] = useState(null);
+  const [pendingRoomRemoval, setPendingRoomRemoval] = useState(null);
+  const [deletingRoom, setDeletingRoom] = useState(false);
   const [settings, setSettings] = useState(null);
   const [settingsLoading, setSettingsLoading] = useState(false);
   const [settingsError, setSettingsError] = useState("");
@@ -450,11 +583,24 @@ function DashboardApp() {
   const [clearSessionId, setClearSessionId] = useState(false);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [familyBlockDialog, setFamilyBlockDialog] = useState(null);
+  const [resumeQueue, setResumeQueue] = useState([]);
+  const [resumeChoiceBusy, setResumeChoiceBusy] = useState(false);
+  const [resumeChoiceError, setResumeChoiceError] = useState("");
   const eventSource = useRef(null);
   const notifyTimer = useRef(null);
   const familyBlockResolver = useRef(null);
   const historyQueryRef = useRef(historySearch);
   const historyMoreRef = useRef(false);
+
+  const updateResumeQueue = useCallback((uniqueId, choice) => {
+    setResumeQueue((current) => {
+      const index = current.findIndex((item) => item.unique_id === uniqueId);
+      if (!choice) return current.filter((item) => item.unique_id !== uniqueId);
+      const item = { unique_id: uniqueId, choice };
+      if (index < 0) return [...current, item];
+      return current.map((existing, i) => i === index ? item : existing);
+    });
+  }, []);
 
   const notify = useCallback((message, isError = false) => {
     setNotice(message);
@@ -485,7 +631,10 @@ function DashboardApp() {
   const mergeSnapshot = useCallback((snapshot) => {
     const nextRooms = (snapshot.rooms || []).map(roomFromSnapshot);
     setRooms(nextRooms);
-    setSpecial(snapshot.special_mode || { rooms: [], blocked_users: {}, trusted_users: [] });
+    setSpecial(snapshot.special_mode || { rooms: [], room_colors: {}, blocked_users: {}, trusted_users: [] });
+    setResumeQueue((snapshot.rooms || [])
+      .filter((room) => room.status === "choose" && room.choice)
+      .map((room) => ({ unique_id: room.unique_id, choice: room.choice })));
     setAuth({
       required: Boolean(snapshot.auth?.required),
       authenticated: Boolean(snapshot.auth?.authenticated),
@@ -522,6 +671,7 @@ function DashboardApp() {
               ? current : [...current, roomFromSnapshot(data)]);
           } else if (type === "removed") {
             setRooms((current) => current.filter((item) => item.unique_id !== uid));
+            updateResumeQueue(uid, null);
             setSpecial((current) => ({ ...current, rooms: current.rooms.filter((name) => name !== uid.toLowerCase()) }));
             setActiveRoom((current) => current === uid ? "" : current);
           } else if (type === "config") {
@@ -536,6 +686,7 @@ function DashboardApp() {
           } else if (type === "status") {
             setRooms((current) => current.map((item) => item.unique_id === uid
               ? { ...item, ...data, room: data.room || item.room, events: item.events } : item));
+            updateResumeQueue(uid, data.status === "choose" ? data.choice : null);
           }
         } catch {
           notify("Nhận được sự kiện realtime không hợp lệ.", true);
@@ -554,7 +705,7 @@ function DashboardApp() {
       eventSource.current?.close();
       window.clearTimeout(notifyTimer.current);
     };
-  }, [loadSnapshot, notify]);
+  }, [loadSnapshot, notify, updateResumeQueue]);
 
   useEffect(() => {
     if (page !== "special") return;
@@ -665,7 +816,11 @@ function DashboardApp() {
     setBusyAction("add");
     try {
       for (const unique_id of names) {
-        await api("/api/rooms", { method: "POST", body: JSON.stringify({ unique_id, auto_reconnect: autoReconnect }) });
+        const result = await api("/api/rooms", {
+          method: "POST",
+          body: JSON.stringify({ unique_id, auto_reconnect: autoReconnect }),
+        });
+        if (result.need_choice) updateResumeQueue(unique_id, result);
       }
       setRoomInput("");
       notify(names.length > 1 ? `Đã thêm ${names.length} room.` : `Đang thêm @${names[0]}.`);
@@ -673,6 +828,27 @@ function DashboardApp() {
       notify(err.message, true);
     } finally {
       setBusyAction("");
+    }
+  }
+
+  async function chooseResumeMode(choice) {
+    const pending = resumeQueue[0];
+    if (!pending || resumeChoiceBusy) return;
+    setResumeChoiceBusy(true);
+    setResumeChoiceError("");
+    try {
+      await api(`/api/rooms/${encodeURIComponent(pending.unique_id)}/reconnect`, {
+        method: "POST",
+        body: JSON.stringify({ choice }),
+      });
+      updateResumeQueue(pending.unique_id, null);
+      notify(choice === "resume"
+        ? `Đang ghép @${pending.unique_id} vào phiên cũ.`
+        : `Đang tạo phiên mới cho @${pending.unique_id}.`);
+    } catch (err) {
+      setResumeChoiceError(err.message);
+    } finally {
+      setResumeChoiceBusy(false);
     }
   }
 
@@ -733,7 +909,6 @@ function DashboardApp() {
             sessionid: settingsSessionId,
             target_idc: settings.session.target_idc || "",
             mode: settings.session.mode_ui || "auto",
-            consent: Boolean(settings.session.consent),
             clear_sessionid: clearSessionId,
           },
         }),
@@ -799,6 +974,55 @@ function DashboardApp() {
     }
   }
 
+  function draftRoomColor(roomUid, color) {
+    const key = roomUid.toLowerCase();
+    setSpecial((current) => ({
+      ...current,
+      room_colors: { ...(current.room_colors || {}), [key]: color },
+    }));
+  }
+
+  async function saveRoomColor(roomUid, color) {
+    try {
+      const result = await api(`/api/rooms/${encodeURIComponent(roomUid)}/label-color`, {
+        method: "POST",
+        body: JSON.stringify({ color }),
+      });
+      setSpecial(result);
+    } catch (err) {
+      notify(err.message, true);
+      try {
+        setSpecial(await api("/api/special-mode"));
+      } catch (refreshError) {
+        notify(refreshError.message, true);
+      }
+    }
+  }
+
+  async function removePendingRoom() {
+    if (!pendingRoomRemoval || deletingRoom) return;
+    const removedUid = pendingRoomRemoval.unique_id.toLowerCase();
+    setDeletingRoom(true);
+    try {
+      await api(`/api/rooms/${encodeURIComponent(pendingRoomRemoval.unique_id)}`, { method: "DELETE" });
+      setRooms((current) => current.filter((room) => room.unique_id.toLowerCase() !== removedUid));
+      setSpecial((current) => ({
+        ...current,
+        rooms: current.rooms.filter((roomUid) => roomUid.toLowerCase() !== removedUid),
+        room_colors: Object.fromEntries(
+          Object.entries(current.room_colors || {}).filter(([roomUid]) => roomUid.toLowerCase() !== removedUid),
+        ),
+      }));
+      setActiveRoom("");
+      setPendingRoomRemoval(null);
+      notify(`Đã xóa @${pendingRoomRemoval.unique_id} khỏi danh sách.`);
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      setDeletingRoom(false);
+    }
+  }
+
   async function moderateSelected(action, entered, knownUniqueId = "") {
     if (!special.rooms.length) {
       notify("Chọn room trước khi đồng bộ block.", true);
@@ -850,7 +1074,7 @@ function DashboardApp() {
     <div className="app-shell">
       <aside className="sidebar">
         <a className="brand" href="#" onClick={(event) => { event.preventDefault(); setPage("rooms"); setActiveRoom(""); }}>
-          <span className="brand-mark"><Radio size={19} /></span>
+          <span className="brand-mark"><img src="/kaynt-logo.png" alt="" /></span>
           <span><b>Kaynt</b><small>LIVEHUB</small></span>
         </a>
         <form className="add-room" onSubmit={submitRooms}>
@@ -878,8 +1102,12 @@ function DashboardApp() {
           {rooms.map((room) => (
             <button key={room.unique_id} className={activeRoom === room.unique_id ? "is-current" : ""}
               onClick={() => { setPage("rooms"); setActiveRoom(room.unique_id); }}>
-              <span className={`nav-dot ${room.status === "connected" ? "is-live" : ""}`} />
-              <span className="nav-room-name">@{room.unique_id}</span>
+              <span className={`room-avatar nav-room-avatar ${room.status === "connected" ? "is-live" : ""}`}>
+                {room.room?.avatar ? <img src={room.room.avatar} alt="" /> : <Radio size={15} />}
+              </span>
+              <span className="nav-room-name" title={room.room?.nickname || `@${room.unique_id}`}>
+                {room.room?.nickname || `@${room.unique_id}`}
+              </span>
               <small>{STATUS[room.status] || room.status}</small>
             </button>
           ))}
@@ -914,7 +1142,7 @@ function DashboardApp() {
             <SpecialPage rooms={rooms} special={special} history={history} historyTotal={historyTotal}
               historySearch={historySearch} setHistorySearch={setHistorySearch}
               historyBusy={historyBusy} historyMoreBusy={historyMoreBusy} onLoadMoreHistory={loadMoreHistory}
-              onToggleRoom={toggleSpecialRoom}
+              onToggleRoom={toggleSpecialRoom} onSetRoomColor={draftRoomColor} onSaveRoomColor={saveRoomColor}
               onModerate={moderateSelected} onNotify={notify}
               onTrust={trustUser} onUntrust={untrustUser}
               onViewUser={(roomUid, user) => openUserProfile(roomUid, user)} />
@@ -932,14 +1160,8 @@ function DashboardApp() {
                 await api(`/api/rooms/${encodeURIComponent(roomUid)}/reconnect`, { method: "POST" });
                 notify(`Đã yêu cầu kết nối lại @${roomUid}.`);
               }}
-              onBack={() => setActiveRoom("")} onRemove={async () => {
-                if (!window.confirm(`Xóa @${selected.unique_id} khỏi danh sách?`)) return;
-                try {
-                  await api(`/api/rooms/${encodeURIComponent(selected.unique_id)}`, { method: "DELETE" });
-                } catch (err) {
-                  notify(err.message, true);
-                }
-              }} />
+              onBack={() => setActiveRoom("")}
+              onRemove={() => setPendingRoomRemoval(selected)} />
           )}
           {!loading && page === "rooms" && !selected && (
             <section className="overview">
@@ -993,7 +1215,16 @@ function DashboardApp() {
       </main>
       {profile && <UserProfileCard roomUid={profile.roomUid} user={profile.user}
         special={special} onClose={() => setProfile(null)} onModerate={moderate}
-        onTrust={trustUser} onUntrust={untrustUser} />}
+        onTrust={trustUser} onUntrust={untrustUser} notify={notify} />}
+      {pendingRoomRemoval && <RoomDeleteDialog room={pendingRoomRemoval} busy={deletingRoom}
+        onCancel={() => setPendingRoomRemoval(null)} onConfirm={removePendingRoom} />}
+      {resumeQueue[0] && <ResumeChoiceDialog
+        roomUid={resumeQueue[0].unique_id}
+        choice={resumeQueue[0].choice}
+        remaining={resumeQueue.length - 1}
+        busy={resumeChoiceBusy}
+        error={resumeChoiceError}
+        onChoose={chooseResumeMode} />}
       {familyBlockDialog && <FamilyBlockConfirmDialog
         user={familyBlockDialog.user} scopeLabel={familyBlockDialog.scopeLabel}
         onCancel={() => resolveFamilyBlockConfirmation(false)}
@@ -1021,7 +1252,7 @@ function SettingsPage({ settings, loading, error, sessionId, setSessionId, clear
     <section className="settings-page">
       <div className="page-title">
         <div><span className="eyebrow">CONFIGURATION</span><h1>Cài đặt</h1>
-          <p>Quản lý session TikTok và quyền sử dụng khi kết nối live.</p></div>
+          <p>Quản lý session cookie dùng riêng cho các request trực tiếp tới TikTok.</p></div>
       </div>
       <section className="panel settings-panel">
         <div className="section-heading">
@@ -1054,12 +1285,7 @@ function SettingsPage({ settings, loading, error, sessionId, setSessionId, clear
               <option value="off">Tắt session</option>
             </select>
           </label>
-          <label className="session-consent">
-            <input type="checkbox" checked={Boolean(session.consent)}
-              onChange={(event) => updateSession("consent", event.target.checked)} disabled={!canEdit} />
-            <span><b>Tôi đồng ý gửi sessionid tới máy chủ ký Euler Stream</b>
-              <small>Cần bật quyền này để TikTokLive ký kết nối có xác thực qua api.eulerstream.com.</small></span>
-          </label>
+          <p className="hint-text">Session cookie chỉ được gửi trong request HTTP trực tiếp tới TikTok để lấy thông tin phòng/luồng. Kết nối TikTokLive không nhận session ID.</p>
           {session.ui_set && <label className="check-row settings-clear">
             <input type="checkbox" checked={clearSessionId}
               onChange={(event) => setClearSessionId(event.target.checked)} disabled={!canEdit} />
@@ -1082,39 +1308,48 @@ function SettingsPage({ settings, loading, error, sessionId, setSessionId, clear
 }
 
 function RoomDetail({ room, onModerate, onBack, onRemove, onReconnect, onNotify, onViewUser }) {
-  const [action, setAction] = useState("");
   const [userId, setUserId] = useState("");
   const [busy, setBusy] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [formError, setFormError] = useState("");
+  const [moderationOpen, setModerationOpen] = useState(false);
   const events = room.events || [];
   const [search, setSearch] = useState("");
-  const [feedFilter, setFeedFilter] = useState("all");
+  const [feedFilter, setFeedFilter] = useState(["all"]);
   const [activityTab, setActivityTab] = useState("comments");
+  const [autoScroll, setAutoScroll] = useState(true);
   const activityFeedRef = useRef(null);
   const feed = events.filter((event) => eventMatchesFilter(event, feedFilter))
     .filter((event) => !search || `${event.user?.nickname || ""} ${event.user?.unique_id || ""} ${eventText(event)}`.toLowerCase().includes(search.toLowerCase()));
 
   useEffect(() => {
-    if (activityTab === "comments" && activityFeedRef.current) {
+    if (autoScroll && activityTab === "comments" && activityFeedRef.current) {
       activityFeedRef.current.scrollTop = activityFeedRef.current.scrollHeight;
     }
-  }, [room.events, activityTab, feedFilter, search]);
+  }, [room.events, activityTab, feedFilter, search, autoScroll]);
 
   async function submitModeration(event) {
     event.preventDefault();
-    if (!action || !userId.trim()) return;
+    const action = event.nativeEvent.submitter?.value;
+    if (!["block", "unblock"].includes(action) || !userId.trim()) return;
     setBusy(true);
     setFormError("");
     try {
       const completed = await onModerate(room.unique_id, action, userId.trim());
       if (completed === false) return;
       setUserId("");
+      setModerationOpen(false);
     } catch (err) {
       setFormError(err.message);
     } finally {
       setBusy(false);
     }
+  }
+
+  function closeModerationDialog() {
+    if (busy) return;
+    setModerationOpen(false);
+    setFormError("");
   }
 
   async function reconnectRoom() {
@@ -1152,63 +1387,85 @@ function RoomDetail({ room, onModerate, onBack, onRemove, onReconnect, onNotify,
           <span className={`status-pill status-${room.status || "idle"}`}><i />{STATUS[room.status] || room.status}</span>
         </div>
       </div>
-      <div className="overview-stats detail-stats">
-        <SummaryCard icon={Eye} label="Đang xem" value={room.stats?.viewers} detail={`Đỉnh ${formatNumber(room.stats?.viewers_peak)}`} />
-        <SummaryCard icon={MessageCircle} label="Bình luận" value={room.stats?.comments} detail="Trong phiên này" />
-        <SummaryCard icon={Heart} label="Kim cương" value={room.stats?.diamonds} detail={`${formatNumber(room.stats?.gifts)} quà`} />
-      </div>
       <div className="live-workspace">
         <div className="live-primary-column">
           <VideoPlayer room={room} />
+          <div className="overview-stats detail-stats video-metrics">
+            <SummaryCard icon={Eye} label="Đang xem" value={room.stats?.viewers} detail={`Đỉnh ${formatNumber(room.stats?.viewers_peak)}`} />
+            <SummaryCard icon={Heart} label="Kim cương" value={room.stats?.diamonds} detail={`${formatNumber(room.stats?.gifts)} quà`} />
+          </div>
         </div>
         <section className="feed-panel">
           <div className="section-heading">
             <div><span className="eyebrow">ROOM ACTIVITY</span><h2>Hoạt động phòng</h2></div>
-            {activityTab === "comments" && <label className="search-box"><Search size={16} /><input value={search}
-              onChange={(event) => setSearch(event.target.value)} placeholder="Tìm trong hoạt động" /></label>}
+            {activityTab === "comments" && <div className="activity-feed-actions">
+              <AutoScrollToggle enabled={autoScroll} onChange={setAutoScroll} />
+              <label className="search-box"><Search size={16} /><input value={search}
+                onChange={(event) => setSearch(event.target.value)} placeholder="Tìm trong hoạt động" /></label>
+            </div>}
           </div>
-          <div className="activity-tabs" role="tablist" aria-label="Nội dung hoạt động">
+          <div className="activity-tabs" role="group" aria-label="Hoạt động phòng">
             <button type="button" role="tab" aria-selected={activityTab === "comments"}
               className={activityTab === "comments" ? "is-active" : ""}
               onClick={() => setActivityTab("comments")}>Bình luận</button>
             <button type="button" role="tab" aria-selected={activityTab === "rank"}
               className={activityTab === "rank" ? "is-active" : ""}
               onClick={() => setActivityTab("rank")}>Rank</button>
-            <button type="button" role="tab" aria-selected={activityTab === "moderation"}
-              className={activityTab === "moderation" ? "is-active" : ""}
-              onClick={() => setActivityTab("moderation")}>Chặn user</button>
+            <button type="button" aria-haspopup="dialog"
+              onClick={() => { setFormError(""); setModerationOpen(true); }}>Chặn user</button>
           </div>
           {activityTab === "comments" ? (
             <>
               <FeedFilters value={feedFilter} onChange={setFeedFilter} />
               <div className="activity-feed" ref={activityFeedRef}>
-                {feed.map((event, index) => <ActivityRow event={event} key={`${event.ts || "e"}-${index}`}
+                {feed.map((event, index) => <ActivityRow event={event} roomUid={room.unique_id} roomInfo={room}
+                  key={`${event.ts || "e"}-${index}`}
                   onViewUser={(user) => onViewUser(room.unique_id, user)} />)}
                 {!feed.length && <div className="empty-feed">Chưa có hoạt động ở mục này.</div>}
               </div>
             </>
-          ) : activityTab === "rank" ? (
-            <RoomRank room={room} onViewUser={(user) => onViewUser(room.unique_id, user)} />
           ) : (
-            <div className="activity-moderation">
-              <span className="eyebrow">MODERATION</span>
-              <h3>Chặn hoặc gỡ chặn trong room này</h3>
-              <form className="manual-form" onSubmit={submitModeration}>
-                <input value={userId} onChange={(event) => setUserId(event.target.value)}
-                  placeholder="TikTok user ID hoặc unique_id" />
-                <button type="button" className={`button ${action === "block" ? "button-danger" : "button-muted"}`}
-                  onClick={() => setAction("block")}><Ban size={15} /> Chặn</button>
-                <button type="button" className={`button ${action === "unblock" ? "button-primary" : "button-muted"}`}
-                  onClick={() => setAction("unblock")}><X size={15} /> Gỡ chặn</button>
-                <button type="submit" className="button button-primary" disabled={busy || !action || !userId.trim()}>
-                  {busy ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />} Thực hiện
-                </button>
-              </form>
-              {formError && <p className="form-error">{formError}</p>}
-            </div>
+            <RoomRank room={room} onViewUser={(user) => onViewUser(room.unique_id, user)} />
           )}
         </section>
       </div>
+      {moderationOpen && (
+        <div className="room-moderation-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) closeModerationDialog();
+        }}>
+          <section className="room-moderation-dialog" role="dialog" aria-modal="true"
+            aria-labelledby="room-moderation-title" aria-describedby="room-moderation-description">
+            <div className="room-moderation-heading">
+              <span className="room-moderation-icon"><Ban size={21} /></span>
+              <button type="button" className="room-moderation-close" aria-label="Đóng hộp thoại"
+                onClick={closeModerationDialog} disabled={busy}><X size={17} /></button>
+            </div>
+            <span className="eyebrow">KIỂM DUYỆT ROOM @{room.unique_id}</span>
+            <h2 id="room-moderation-title">Chặn hoặc gỡ chặn user</h2>
+            <p id="room-moderation-description">Nhập TikTok user ID hoặc username để thực hiện trong room này.</p>
+            <form className="room-moderation-form" onSubmit={submitModeration}>
+              <label htmlFor={`room-moderation-user-${room.unique_id}`}>TikTok user ID hoặc username</label>
+              <input id={`room-moderation-user-${room.unique_id}`} autoFocus value={userId}
+                onChange={(event) => setUserId(event.target.value)}
+                placeholder="Ví dụ: 123456789 hoặc username" />
+              {formError && <p className="form-error" role="alert">{formError}</p>}
+              <div className="room-moderation-actions">
+                <button type="button" className="button button-muted" onClick={closeModerationDialog} disabled={busy}>
+                  Đóng
+                </button>
+                <button type="submit" name="action" value="unblock" className="button button-primary"
+                  disabled={busy || !userId.trim()}>
+                  {busy ? <LoaderCircle size={14} className="spin" /> : <X size={14} />} Gỡ chặn
+                </button>
+                <button type="submit" name="action" value="block" className="button button-danger"
+                  disabled={busy || !userId.trim()}>
+                  {busy ? <LoaderCircle size={14} className="spin" /> : <Ban size={14} />} Chặn user
+                </button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
     </section>
   );
 }
@@ -1256,22 +1513,32 @@ function RankRow({ position, user, value, valueLabel, onViewUser }) {
     : <div className="rank-row">{content}</div>;
 }
 
-function ActivityRow({ event, onViewUser, compact = false, roomUid = "" }) {
+function ActivityRow({ event, onViewUser, compact = false, roomUid = "", roomInfo, roomColor }) {
   const time = event.ts ? new Date(Number(event.ts) * 1000).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
+  const roomName = roomInfo?.room?.nickname || roomInfo?.nickname || `@${roomUid}`;
+  const roomAvatar = roomInfo?.room?.avatar || roomInfo?.avatar;
   const user = event.user || {};
-  const isArrival = event.kind === "join"
-    || (event.kind === "barrage" && ["entrance", "fan_entrance", "enigma_entrance"].includes(event.sub));
+  const isSystem = event.kind === "system";
+  const isArrival = event.kind === "join" || event.kind === "leave"
+    || (event.kind === "barrage" && ["entrance", "fan_entrance", "enigma_entrance"].includes(event.sub))
+    || (event.kind === "system" && /vào|rời|ra khỏi/i.test(event.text || ""));
   const rowType = event.kind === "gift" ? "is-gift"
-    : event.kind === "join" || event.kind === "barrage" ? "is-arrival" : "";
+    : isArrival ? "is-arrival"
+      : isSystem ? "is-system" : "";
   const openProfile = () => onViewUser?.(user);
-  const userName = user.id && onViewUser
+  const userName = isSystem
+    ? <span className="activity-user">Thông báo</span>
+    : user.id && onViewUser
     ? <button className="activity-user" type="button" onClick={openProfile}>{user.nickname || "Người xem"}</button>
     : <span className="activity-user">{user.nickname || "Người xem"}</span>;
   const giftImage = event.kind === "gift" && event.gift_img
     ? <img className="activity-gift-image" src={event.gift_img} alt="" />
     : null;
-  return <article className={`activity-row ${rowType} ${event.kind !== "comment" ? "is-single-line" : ""} ${compact ? "is-compact" : ""}`}>
-    {user.avatar ? (
+  return <article className={`activity-row ${rowType} ${event.kind !== "comment" ? "is-single-line" : ""} ${compact ? "is-compact" : ""} ${roomColor ? "has-room-color" : ""}`}
+    style={roomColor ? { "--room-label-color": roomColor } : undefined}>
+    {isSystem ? (
+      <span className="activity-avatar is-notification" aria-hidden="true"><Bell size={16} /></span>
+    ) : user.avatar ? (
       user.id && onViewUser
         ? <button className="activity-avatar" type="button" onClick={openProfile} aria-label={`Mở hồ sơ @${user.unique_id || user.id}`}><img src={user.avatar} alt="" /></button>
         : <span className="activity-avatar"><img src={user.avatar} alt="" /></span>
@@ -1294,7 +1561,10 @@ function ActivityRow({ event, onViewUser, compact = false, roomUid = "" }) {
         </span>
       )}
     </span>
-    <time>{roomUid && <span className="activity-room-tag">@{roomUid}</span>}{time}</time>
+    <time>{roomUid && <span className="activity-room-tag" title={`@${roomUid}`}>
+      {roomAvatar ? <img src={roomAvatar} alt="" /> : <i>{roomName.slice(0, 1).toUpperCase()}</i>}
+      <span>{roomName}</span>
+    </span>}{time}</time>
   </article>;
 }
 
@@ -1319,15 +1589,19 @@ function UserLevels({ user }) {
   );
 }
 
-function UserProfileCard({ roomUid, user, special, onClose, onModerate, onTrust, onUntrust }) {
+function UserProfileCard({ roomUid, user, special, onClose, onModerate, onTrust, onUntrust, notify }) {
   const [detail, setDetail] = useState(null);
   const [history, setHistory] = useState(null);
   const [checkResult, setCheckResult] = useState(null);
-  const [loadError, setLoadError] = useState("");
   const [busy, setBusy] = useState("");
-  const [actionError, setActionError] = useState("");
   const [checking, setChecking] = useState(false);
-  const [checkingError, setCheckingError] = useState("");
+  const [defaultDateRange] = useState(() => {
+    const to = vietnamDateString(new Date());
+    return { from: subtractCalendarRange(to, { days: 6 }), to };
+  });
+  const [fromDate, setFromDate] = useState(defaultDateRange.from);
+  const [toDate, setToDate] = useState(defaultDateRange.to);
+  const [datePreset, setDatePreset] = useState("7d");
 
   useEffect(() => {
     let active = true;
@@ -1361,27 +1635,24 @@ function UserProfileCard({ roomUid, user, special, onClose, onModerate, onTrust,
         .filter((result) => result.status === "rejected")
         .map((result) => result.reason?.message)
         .filter(Boolean);
-      if (failures.length) setLoadError(failures.join(" · "));
+      if (failures.length) notify(failures.join(" · "), true);
     });
     return () => { active = false; };
   }, [roomUid, user.id, user.nickname, user.unique_id, user.avatar, user.gift_level, user.gift_icon,
     user.gift_bg, user.fan?.level, user.fan?.name, user.fan?.icon, user.fan?.bg, user.rank,
-    user.rank_icon, user.rank_bg, user.followers, user.following]);
+    user.rank_icon, user.rank_bg, user.followers, user.following, notify]);
 
   const profileUser = detail?.user || user;
-  const stats = detail?.stats || {};
   const trusted = isFamilyUser(user, special.trusted_users);
   const blockedHere = (special.blocked_users?.[user.id] || [])
     .some((uid) => String(uid).toLowerCase() === String(roomUid || "").toLowerCase());
-  const badges = profileUser.badges || [];
 
   async function moderate(action) {
     setBusy(action);
-    setActionError("");
     try {
       await onModerate(roomUid, action, String(user.id), user.unique_id || "");
     } catch (error) {
-      setActionError(error.message);
+      notify(error.message, true);
     } finally {
       setBusy("");
     }
@@ -1389,28 +1660,44 @@ function UserProfileCard({ roomUid, user, special, onClose, onModerate, onTrust,
 
   async function toggleTrusted() {
     setBusy("trusted");
-    setActionError("");
     try {
       await (trusted ? onUntrust : onTrust)({ ...profileUser, ...history, id: user.id });
     } catch (error) {
-      setActionError(error.message);
+      notify(error.message, true);
     } finally {
       setBusy("");
     }
   }
 
+  function selectDatePreset(preset) {
+    const to = vietnamDateString(new Date());
+    setFromDate(subtractCalendarRange(to, preset));
+    setToDate(to);
+    setDatePreset(preset.key);
+  }
+
   async function checkUser() {
     setChecking(true);
-    setCheckingError("");
     setCheckResult(null);
     try {
+      const fromTime = fromDate ? Date.parse(`${fromDate}T00:00:00+07:00`) : null;
+      const toTime = toDate ? Date.parse(`${toDate}T23:59:59.999+07:00`) : null;
+      if ((fromTime !== null && !Number.isFinite(fromTime)) || (toTime !== null && !Number.isFinite(toTime))) {
+        throw new Error("Ngày lọc không hợp lệ");
+      }
+      if (fromTime !== null && toTime !== null && fromTime > toTime) {
+        throw new Error("Ngày bắt đầu phải trước hoặc bằng ngày kết thúc");
+      }
+      const payload = { unique_id: user.unique_id || "", nickname: user.nickname || "" };
+      if (fromTime !== null) payload.from_time = fromTime;
+      if (toTime !== null) payload.to_time = toTime;
       const result = await api(`/api/user-history/${encodeURIComponent(user.id)}/check`, {
         method: "POST",
-        body: JSON.stringify({ unique_id: user.unique_id || "", nickname: user.nickname || "" }),
+        body: JSON.stringify(payload),
       });
       setCheckResult(result.check || result);
     } catch (error) {
-      setCheckingError(error.message);
+      notify(error.message, true);
     } finally {
       setChecking(false);
     }
@@ -1428,13 +1715,15 @@ function UserProfileCard({ roomUid, user, special, onClose, onModerate, onTrust,
             {profileUser.avatar ? <img src={profileUser.avatar} alt="" /> : (profileUser.nickname || profileUser.unique_id || "?").slice(0, 1).toUpperCase()}
           </span>
           <div className="profile-heading">
-            <h2>{profileUser.nickname || `@${profileUser.unique_id || user.id}`}</h2>
+            <div className="profile-name-line">
+              <h2>{profileUser.nickname || `@${profileUser.unique_id || user.id}`}</h2>
+              <UserLevels user={profileUser} />
+            </div>
             <span>@{profileUser.unique_id || "—"}</span>
             <small>ID {user.id}</small>
-            <span className={`profile-user-state ${trusted ? "is-family" : blockedHere ? "is-blocked" : "is-unblocked"}`}>
-              {trusted ? <Shield size={12} /> : blockedHere ? <Ban size={12} /> : <Check size={12} />}
-              {trusted ? "Người nhà" : blockedHere ? "Đã chặn trong room" : "Chưa chặn"}
-            </span>
+            {blockedHere && <span className="profile-user-state is-blocked">
+              <Ban size={12} />Đã chặn trong room
+            </span>}
           </div>
           {profileUser.unique_id && <a className="profile-tiktok-link" href={`https://www.tiktok.com/@${encodeURIComponent(profileUser.unique_id)}`}
             target="_blank" rel="noreferrer">Mở TikTok ↗</a>}
@@ -1444,24 +1733,25 @@ function UserProfileCard({ roomUid, user, special, onClose, onModerate, onTrust,
           <span><b>{formatNumber(profileUser.following)}</b><small>Đang theo dõi</small></span>
           <span><b className="profile-country">{history?.country && <CountryFlag country={history.country} />}{history?.country || "—"}</b><small>Quốc gia</small></span>
         </div>
-        {!!(badges.length || profileUser.gift_level || profileUser.fan?.level || profileUser.mod || profileUser.sub) && <div className="profile-badges">
-          {badges.map((badge, index) => <span key={`${badge.scene || "badge"}-${badge.label || index}`}>
-            {badge.icon && <img src={badge.icon} alt="" />}
-            {badge.label || badge.scene}{badge.level ? ` ${badge.level}` : ""}
-          </span>)}
-          {profileUser.gift_level ? <span>Quà cấp {profileUser.gift_level}</span> : null}
-          {profileUser.fan?.level ? <span>{profileUser.fan.name || "Fan"} cấp {profileUser.fan.level}</span> : null}
-          {profileUser.mod && <span>Quản trị viên</span>}
-          {profileUser.sub && <span>Đăng ký</span>}
-        </div>}
-        <div className="profile-session-stats">
-          <span><b>{formatNumber(stats.comments)}</b><small>Bình luận</small></span>
-          <span><b>{formatNumber(stats.gifts)}</b><small>Quà</small></span>
-          <span><b>{formatNumber(stats.diamonds)}</b><small>Kim cương</small></span>
-          <span><b>{detail?.rank_gift ? `#${detail.rank_gift}` : "—"}</b><small>Hạng quà</small></span>
-          <span><b>{detail?.rank_comment ? `#${detail.rank_comment}` : "—"}</b><small>Hạng bình luận</small></span>
+        <div className="profile-date-range">
+          <b className="profile-date-range-title">Khoảng ngày kiểm tra</b>
+          <div className="profile-check-filter">
+            <label>Từ ngày<input type="date" value={fromDate} onChange={(event) => {
+              setFromDate(event.target.value);
+              setDatePreset("");
+            }} /></label>
+            <label>Đến ngày<input type="date" value={toDate} onChange={(event) => {
+              setToDate(event.target.value);
+              setDatePreset("");
+            }} /></label>
+          </div>
+          <div className="profile-date-presets" aria-label="Chọn nhanh khoảng ngày">
+            {KAYNT_DATE_PRESETS.map((preset) => <button key={preset.key} type="button"
+              className={datePreset === preset.key ? "is-active" : ""}
+              aria-pressed={datePreset === preset.key}
+              onClick={() => selectDatePreset(preset)}>{preset.label}</button>)}
+          </div>
         </div>
-        {loadError && <p className="profile-message">{loadError}</p>}
         <div className="profile-actions">
           <button type="button" className={`button ${blockedHere ? "button-muted" : "button-danger"}`}
             disabled={!roomUid || !!busy} onClick={() => moderate(blockedHere ? "unblock" : "block")}>
@@ -1473,9 +1763,19 @@ function UserProfileCard({ roomUid, user, special, onClose, onModerate, onTrust,
           <button type="button" className="button button-muted" disabled={checking}
             onClick={checkUser}>{checking ? <LoaderCircle className="spin" size={14} /> : <Search size={14} />} Kiểm tra</button>
         </div>
-        {actionError && <p className="profile-message is-error">{actionError}</p>}
-        {checkingError && <p className="profile-message is-error">{checkingError}</p>}
-        {checkResult && <pre className="profile-check-result">{JSON.stringify(checkResult, null, 2)}</pre>}
+        {checkResult && <section className="profile-check-details">
+          <b className="profile-check-heading">Kết quả Kaynt check</b>
+          {Array.isArray(checkResult.rooms) ? <>
+            <div className="profile-kaynt-rooms">
+              {checkResult.rooms.map((room) => <a className="profile-kaynt-room" key={String(room.id_room)}
+                href={`https://www.tiktok.com/@${encodeURIComponent(String(room.id_room))}`}
+                target="_blank" rel="noreferrer" aria-label={`Mở room ${room.id_room} trên TikTok`}>
+                <b>Room {room.id_room}</b>
+                <strong><Diamond size={12} />{formatNumber(room.total_diamond)}</strong>
+              </a>)}
+            </div>
+          </> : <pre className="profile-check-result">{JSON.stringify(checkResult, null, 2)}</pre>}
+        </section>}
       </section>
     </div>
   );
@@ -1489,7 +1789,7 @@ function HistoryUserRow({ user, selectedRooms, rooms, special, historyAction, on
   const fullyBlocked = selectedRooms.length > 0 && blockedCount === selectedRooms.length;
   const isFamily = isFamilyUser(user, special.trusted_users);
   const familyBusy = historyAction === `family:${user.id}`;
-  return <article className={`history-row ${blockedCount ? "is-blocked" : "is-unblocked"}`}>
+  return <article className={`history-row ${blockedCount ? "is-blocked" : "is-unblocked"} ${isFamily ? "is-family" : ""}`}>
     <button className="history-user" type="button"
       onClick={() => onViewUser(selectedRooms[0]?.unique_id || rooms[0]?.unique_id || "", user)}>
       <span className="history-avatar">
@@ -1507,7 +1807,6 @@ function HistoryUserRow({ user, selectedRooms, rooms, special, historyAction, on
         : "Chưa chọn room"}
     </span>
     <span className="history-tags">
-      {isFamily && <span className="family-pill"><Shield size={11} />Người nhà</span>}
       <span className="country-tag"><CountryFlag country={user.country} />{user.country || "Chưa rõ"}</span>
     </span>
     <div className="history-actions">
@@ -1537,16 +1836,19 @@ function HistoryLoadingFooter({ context }) {
   return context ? <div className="history-loading-more"><LoaderCircle size={14} className="spin" /> Đang tải thêm người xem…</div> : null;
 }
 
-function SpecialPage({ rooms, special, history, historyTotal, historySearch, setHistorySearch, historyBusy, historyMoreBusy, onLoadMoreHistory, onToggleRoom, onModerate, onNotify, onViewUser, onTrust, onUntrust }) {
+function SpecialPage({ rooms, special, history, historyTotal, historySearch, setHistorySearch, historyBusy, historyMoreBusy, onLoadMoreHistory, onToggleRoom, onSetRoomColor, onSaveRoomColor, onModerate, onNotify, onViewUser, onTrust, onUntrust }) {
   const [userId, setUserId] = useState("");
   const [action, setAction] = useState("block");
   const [activeTab, setActiveTab] = useState("live");
   const [busy, setBusy] = useState(false);
   const [historyAction, setHistoryAction] = useState("");
-  const [sharedFilter, setSharedFilter] = useState("all");
+  const [sharedFilter, setSharedFilter] = useState(["all"]);
   const [sharedSearch, setSharedSearch] = useState("");
+  const [autoScroll, setAutoScroll] = useState(true);
   const activityFeedRef = useRef(null);
   const selectedRooms = rooms.filter((room) => special.rooms.includes(room.unique_id.toLowerCase()));
+  const connectedSelectedRooms = selectedRooms.filter((room) => room.status === "connected");
+  const selectedRoomByUid = new Map(selectedRooms.map((room) => [room.unique_id.toLowerCase(), room]));
   const searchQuery = historySearch.trim().toLowerCase().replace(/^@/, "");
   const extraFamilyUsers = (special.trusted_users || [])
     .filter((trusted) => !history.some((user) => isFamilyUser(user, [trusted])))
@@ -1577,8 +1879,8 @@ function SpecialPage({ rooms, special, history, historyTotal, historySearch, set
 
   useEffect(() => {
     const feed = activityFeedRef.current;
-    if (feed) feed.scrollTop = feed.scrollHeight;
-  }, [filteredSharedEvents.length, sharedFilter, sharedSearch, latestSharedEvent?.sourceRoom, latestSharedEvent?.ts]);
+    if (autoScroll && feed) feed.scrollTop = feed.scrollHeight;
+  }, [autoScroll, filteredSharedEvents.length, sharedFilter, sharedSearch, latestSharedEvent?.sourceRoom, latestSharedEvent?.ts]);
 
   async function submit(event) {
     event.preventDefault();
@@ -1634,46 +1936,48 @@ function SpecialPage({ rooms, special, history, historyTotal, historySearch, set
           aria-selected={activeTab === key} className={activeTab === key ? "is-active" : ""}
           onClick={() => setActiveTab(key)}><Icon size={15} />{label}</button>)}
       </div>
-      {activeTab === "live" && <>
+      {activeTab === "live" && <div className="special-live-layout">
       <section className="panel special-live-panel">
         <div className="section-heading">
-          <div><span className="eyebrow">LIVE MONITOR</span><h2>Hai luồng live</h2></div>
-          <small className="special-live-hint">Hiển thị 2 room đầu tiên trong phạm vi đã chọn</small>
+          <div><span className="eyebrow">LIVE MONITOR</span><h2>Các phiên live</h2></div>
+          <small className="special-live-hint">Các room đã chọn đang kết nối</small>
         </div>
-        <div className="special-live-grid">
-          {[0, 1].map((index) => {
-            const room = selectedRooms[index];
+        {connectedSelectedRooms.length ? <div className="special-live-grid">
+          {connectedSelectedRooms.map((room) => {
             const canPlay = room?.status === "connected" && room.qualities?.length;
-            return <article className="special-live-card" key={room?.unique_id || `empty-${index}`}>
+            return <article className="special-live-card" key={room.unique_id}>
               <div className="special-live-heading">
-                <b>{room ? `@${room.unique_id}` : `Luồng ${index + 1}`}</b>
-                <span className={`status-pill status-${room?.status || "idle"}`}><i />{room ? STATUS[room.status] || room.status : "Chưa chọn room"}</span>
+                <b>@{room.unique_id}</b>
+                <span className={`status-pill status-${room.status || "idle"}`}><i />{STATUS[room.status] || room.status}</span>
               </div>
               <div className="special-live-player">
                 {canPlay ? <VideoPlayer room={room} compact /> : (
                   <div className="video-placeholder">
                     <Video size={25} />
-                    <span>{room
-                      ? room.status === "connected" ? "Chưa có luồng video" : STATUS[room.status] || "Room chưa live"
-                      : "Chọn room trong phạm vi để xem live"}</span>
+                    <span>{room.status === "connected" ? "Chưa có luồng video" : STATUS[room.status] || "Room chưa live"}</span>
                   </div>
                 )}
               </div>
             </article>;
           })}
-        </div>
+        </div> : <div className="empty-feed">Chưa có room nào trong phạm vi đang kết nối.</div>}
       </section>
       <section className="panel special-activity-panel">
         <div className="section-heading">
           <div><span className="eyebrow">SHARED ACTIVITY</span><h2>Hoạt động chung</h2></div>
-          <label className="search-box"><Search size={16} /><input value={sharedSearch}
-            onChange={(event) => setSharedSearch(event.target.value)} placeholder="Tìm hoạt động hoặc room" /></label>
+          <div className="activity-feed-actions">
+            <AutoScrollToggle enabled={autoScroll} onChange={setAutoScroll} />
+            <label className="search-box"><Search size={16} /><input value={sharedSearch}
+              onChange={(event) => setSharedSearch(event.target.value)} placeholder="Tìm hoạt động hoặc room" /></label>
+          </div>
         </div>
         <FeedFilters value={sharedFilter} onChange={setSharedFilter} />
         <div className="activity-feed special-activity-feed" ref={activityFeedRef}>
           {filteredSharedEvents.map((event) => <ActivityRow
             event={event}
             roomUid={event.sourceRoom}
+            roomInfo={selectedRoomByUid.get(event.sourceRoom.toLowerCase())}
+            roomColor={special.room_colors?.[event.sourceRoom.toLowerCase()]}
             key={`${event.sourceRoom}-${event.ts || "event"}-${event.sourceIndex}`}
             onViewUser={(user) => onViewUser(event.sourceRoom, user)} />)}
           {!filteredSharedEvents.length && <div className="empty-feed">
@@ -1681,17 +1985,26 @@ function SpecialPage({ rooms, special, history, historyTotal, historySearch, set
           </div>}
         </div>
       </section>
-      </>}
+      </div>}
       {activeTab === "rooms" && (
       <section className="panel">
         <div className="section-heading"><div><span className="eyebrow">ROOM SCOPE</span><h2>Room tham gia</h2></div></div>
         <div className="room-select-grid">
-          {rooms.map((room) => <label key={room.unique_id} className="room-select">
-            <input type="checkbox" checked={special.rooms.includes(room.unique_id.toLowerCase())}
+          {rooms.map((room) => {
+            const roomUid = room.unique_id.toLowerCase();
+            const roomColor = special.room_colors?.[roomUid] || "#2f8fea";
+            return <div key={room.unique_id} className="room-select">
+            <input type="checkbox" aria-label={`Chọn @${room.unique_id} cho Quản lý`}
+              checked={special.rooms.includes(roomUid)}
               onChange={() => onToggleRoom(room.unique_id)} />
-            <span className="nav-dot" /><b>@{room.unique_id}</b>
+            <span className="room-label-dot" style={{ backgroundColor: roomColor }} /><b>@{room.unique_id}</b>
             <small>{STATUS[room.status] || room.status}</small>
-          </label>)}
+            <input className="room-select-color" type="color" value={roomColor}
+              aria-label={`Màu hoạt động của @${room.unique_id}`}
+              onChange={(event) => onSetRoomColor(room.unique_id, event.target.value)}
+              onBlur={(event) => onSaveRoomColor(room.unique_id, event.target.value)} />
+          </div>;
+          })}
           {!rooms.length && <div className="empty-feed">Thêm room trước để chọn phạm vi.</div>}
         </div>
       </section>

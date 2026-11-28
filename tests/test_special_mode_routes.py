@@ -190,6 +190,18 @@ class SpecialModeRouteTests(unittest.TestCase):
         self.assertIn("unknown", response.get_json()["error"])
         self.assertEqual(store.get()["special_rooms"], [])
 
+    def test_room_label_color_response_preserves_special_mode_state(self) -> None:
+        store.save_room("alpha", auto_reconnect=True, auto_record=False)
+        store.set_special_rooms(["alpha"])
+
+        response = self.client.post("/api/rooms/ALPHA/label-color", json={"color": "#12AB34"})
+
+        self.assertEqual(response.status_code, 200)
+        result = response.get_json()
+        self.assertEqual(result["rooms"], ["alpha"])
+        self.assertEqual(result["room_colors"], {"alpha": "#12ab34"})
+        self.assertEqual(store.get()["room_colors"], {"alpha": "#12ab34"})
+
     def test_user_history_route_applies_country_and_family_filters(self) -> None:
         store.record_seen_user({"id": "12345", "unique_id": "person"})
         store.update_seen_user("12345", {"country": "VN"})

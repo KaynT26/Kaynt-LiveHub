@@ -90,7 +90,6 @@ QComboBox QAbstractItemView {{ background: {C['surface2']}; color: {C['text']}; 
 QCheckBox {{ color: {C['text2']}; spacing: 8px; }}
 QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 4px; border: 1px solid #3a4152; background: {C['surface2']}; }}
 QCheckBox::indicator:checked {{ background: {C['brand']}; border-color: {C['brand']}; }}
-QCheckBox#consent {{ color: {C['text2']}; background: rgba(251,191,36,20); border: 1px solid rgba(251,191,36,60); border-radius: 10px; padding: 8px; }}
 QPlainTextEdit {{
   background: {C['surface']}; color: {C['text2']}; border: 1px solid {C['border']}; border-radius: 12px;
   padding: 6px; selection-background-color: #5b2333;
@@ -517,7 +516,7 @@ class Launcher(QWidget):
         # sessionid
         f, cl = card()
         cl.addWidget(label("Đăng nhập TikTok (sessionid)", "h"))
-        cl.addWidget(label("Dùng để xem live giới hạn độ tuổi. Lấy trong Chrome đã đăng nhập tiktok.com: F12 → Application → "
+        cl.addWidget(label("Dùng riêng cho request HTTP trực tiếp tới TikTok. Lấy trong Chrome đã đăng nhập tiktok.com: F12 → Application → "
                            "Cookies → https://www.tiktok.com → sessionid và tt-target-idc.", "help", wrap=True))
         self.sess_status = label(wrap=True)
         cl.addWidget(self.sess_status)
@@ -538,11 +537,7 @@ class Launcher(QWidget):
         row.addLayout(c1, 1)
         row.addLayout(c2, 1)
         cl.addLayout(row)
-        self.in_consent = QCheckBox("Tôi hiểu TikTokLive sẽ gửi sessionid tới máy chủ ký Euler Stream để kết nối, và sessionid "
-                                    "cho toàn quyền vào tài khoản TikTok. Tôi đồng ý (nên dùng tài khoản phụ).")
-        self.in_consent.setObjectName("consent")
-        self._wrap_checkbox(self.in_consent)
-        cl.addWidget(self.in_consent)
+        cl.addWidget(label("TikTokLive không nhận session ID; cookie chỉ được gửi trực tiếp tới TikTok khi lấy room-info.", "help", wrap=True))
         self.btn_clear_sid = self._clear_btn("Xoá sessionid đã lưu", "clear_sessionid", self.sess_status)
         cl.addWidget(self.btn_clear_sid, 0, Qt.AlignLeft)
         lay.addWidget(f)
@@ -587,19 +582,6 @@ class Launcher(QWidget):
         bar.addWidget(save)
         olay.addLayout(bar)
         return outer
-
-    def _wrap_checkbox(self, cb: QCheckBox) -> None:
-        # QCheckBox không tự xuống dòng -> giới hạn chiều rộng chữ bằng cách chèn xuống dòng mềm
-        txt = cb.text()
-        words, lines, cur = txt.split(), [], ""
-        for w in words:
-            if len(cur) + len(w) > 70:
-                lines.append(cur)
-                cur = w
-            else:
-                cur = (cur + " " + w).strip()
-        lines.append(cur)
-        cb.setText("\n".join(lines))
 
     def _clear_btn(self, text: str, flag: str, status: QLabel) -> QPushButton:
         b = QPushButton(text)
@@ -805,7 +787,6 @@ class Launcher(QWidget):
         self.in_idc.setText(s["target_idc"])
         i = self.in_mode.findData(s["mode"])
         self.in_mode.setCurrentIndex(max(0, i))
-        self.in_consent.setChecked(s["consent"])
         self.btn_clear_sid.setVisible(s["ui_set"])
         g = v["sign"]
         self._status(self.sign_status, "ok" if g["configured"] else "",
@@ -826,9 +807,6 @@ class Launcher(QWidget):
 
     def save_settings(self) -> None:
         sid = self.in_sid.text().strip()
-        if sid and not self.in_consent.isChecked():
-            QMessageBox.warning(self, "Kaynt LiveHub", "Cần tick ô đồng ý gửi sessionid tới máy chủ ký thì sessionid mới dùng được.")
-            return
         if sid and not self.in_idc.text().strip():
             QMessageBox.warning(self, "Kaynt LiveHub", "Nhập thêm tt-target-idc (cookie tt-target-idc cùng chỗ với sessionid).")
             self.in_idc.setFocus()
@@ -836,7 +814,7 @@ class Launcher(QWidget):
         body = {
             "autostart": self.cb_autostart.isChecked(),
             "session": {"sessionid": sid, "target_idc": self.in_idc.text().strip(), "mode": self.in_mode.currentData(),
-                        "consent": self.in_consent.isChecked(), "clear_sessionid": bool(self.clear_flags.get("clear_sessionid"))},
+                        "clear_sessionid": bool(self.clear_flags.get("clear_sessionid"))},
             "sign_api_key": self.in_key.text().strip(), "clear_sign_api_key": bool(self.clear_flags.get("clear_sign_api_key")),
             "access_password": self.in_pw.text(), "clear_access_password": bool(self.clear_flags.get("clear_access_password")),
         }

@@ -1,7 +1,7 @@
 """
 Lưu cấu hình nhập từ giao diện vào data/settings.json (chỉ nằm trên máy này, đã có trong .gitignore):
   - danh sách phòng đã thêm (để mở lại app là tự kết nối)
-  - sessionid / tt-target-idc / chế độ dùng / đồng ý gửi tới máy chủ ký
+  - sessionid / tt-target-idc / chế độ dùng
   - API key Euler Stream, mật khẩu truy cập qua WiFi
   - tự kết nối khi mở app
 
@@ -19,17 +19,16 @@ from typing import Any, Callable, Dict, List
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 PATH = os.path.join(DATA_DIR, "settings.json")
-SIGN_HOST = "api.eulerstream.com"
-
 DEFAULTS: Dict[str, Any] = {
     "version": 1,
     "autostart": True,          # mở app là tự kết nối các phòng đã lưu
     "rooms": [],                # [{"unique_id", "auto_reconnect", "auto_record", "room_id"}]
     "special_rooms": [],
+    "room_colors": {},
     "trusted_users": [],
     "user_history": {},
     "blocked_users": {},
-    "session": {"sessionid": "", "target_idc": "", "mode": "auto", "consent": False},
+    "session": {"sessionid": "", "target_idc": "", "mode": "auto"},
     "sign_api_key": "",
     "access_password": "",
 }
@@ -130,14 +129,26 @@ def save_room_id(uid: str, room_id: str | int) -> None:
 
 def forget_room(uid: str) -> None:
     def fn(d: Dict[str, Any]) -> None:
-        d["rooms"] = [r for r in d["rooms"] if r["unique_id"] != uid]
+        d["rooms"] = [r for r in d["rooms"] if str(r.get("unique_id", "")).lower() != uid.lower()]
         d["special_rooms"] = [room for room in d.get("special_rooms", []) if str(room).lower() != uid.lower()]
+        colors = d.get("room_colors")
+        if not isinstance(colors, dict):
+            colors = {}
+        d["room_colors"] = {
+            room_uid: color for room_uid, color in colors.items()
+            if str(room_uid).lower() != uid.lower()
+        }
     update(fn)
 
 
 def set_special_rooms(room_uids: List[str]) -> None:
     normalized = list(dict.fromkeys(str(uid).strip().lower() for uid in room_uids if str(uid).strip()))
     update(lambda d: d.__setitem__("special_rooms", normalized))
+
+
+def set_room_color(uid: str, color: str) -> None:
+    room_uid = str(uid).strip().lower()
+    update(lambda d: d.setdefault("room_colors", {}).__setitem__(room_uid, color.lower()))
 
 
 def save_trusted_user(user: Dict[str, str]) -> None:
@@ -376,7 +387,7 @@ def record_unblock(user_id: str, room_uid: str) -> None:
 # ----------------------------------------------------------------- giá trị hiệu lực (giao diện > .env)
 # Giá trị gốc từ .env (chụp lại lần đầu) để khi xoá ô trên giao diện thì quay về .env
 _ENV_KEYS = ("TIKTOK_SESSIONID", "TIKTOK_TARGET_IDC", "TIKTOK_SESSION_MODE",
-             "WHITELIST_AUTHENTICATED_SESSION_ID_HOST", "SIGN_API_KEY", "ACCESS_PASSWORD")
+             "SIGN_API_KEY", "ACCESS_PASSWORD")
 _env_orig: Dict[str, str] = {}
 
 
@@ -399,8 +410,7 @@ def effective_session() -> Dict[str, Any]:
     sid = ui_sid or _env("TIKTOK_SESSIONID")
     idc = (s.get("target_idc") or "").strip() or _env("TIKTOK_TARGET_IDC")
     mode = (s.get("mode") if ui_sid else (_env("TIKTOK_SESSION_MODE") or s.get("mode"))) or "auto"
-    consent = bool(s.get("consent")) or _env("WHITELIST_AUTHENTICATED_SESSION_ID_HOST") == SIGN_HOST
-    return {"sid": sid, "idc": idc, "mode": str(mode).strip().lower(), "consent": consent, "from_ui": bool(ui_sid)}
+    return {"sid": sid, "idc": idc, "mode": str(mode).strip().lower(), "from_ui": bool(ui_sid)}
 
 
 def effective_sign_key() -> str:
@@ -419,9 +429,9 @@ def _set_env(k: str, v: str) -> None:
 
 
 def apply_env() -> None:
-    """TikTokLive đọc SIGN_API_KEY và WHITELIST_... từ biến môi trường -> đồng bộ theo cấu hình hiện tại."""
+    """Keep signing credentials separate from TikTok session cookies."""
     _set_env("SIGN_API_KEY", effective_sign_key())
-    _set_env("WHITELIST_AUTHENTICATED_SESSION_ID_HOST", SIGN_HOST if effective_session()["consent"] else "")
+    _set_env("WHITELIST_AUTHENTICATED_SESSION_ID_HOST", "")
 
 
 # ----------------------------------------------------------------- dùng chung cho app.py và cửa sổ launcher
@@ -445,8 +455,6 @@ def apply_patch(b: Dict[str, Any]) -> Dict[str, Any]:
             ds["target_idc"] = str(sess.get("target_idc") or "").strip()
         if sess.get("mode") in ("auto", "always", "off"):
             ds["mode"] = sess["mode"]
-        if "consent" in sess:
-            ds["consent"] = bool(sess["consent"])
         if b.get("clear_sign_api_key"):
             d["sign_api_key"] = ""
         elif (b.get("sign_api_key") or "").strip():
@@ -466,15 +474,13 @@ def public_view() -> Dict[str, Any]:
     problem = ""
     if e["sid"] and not e["idc"]:
         problem = "Thiếu tt-target-idc"
-    elif e["sid"] and not e["consent"]:
-        problem = "Chưa tick đồng ý gửi sessionid tới máy chủ ký"
     key = effective_sign_key()
     pw = effective_password()
     return {
         "autostart": bool(d.get("autostart")),
         "rooms": d["rooms"],
         "session": {"configured": bool(e["sid"]), "masked": mask(e["sid"]), "ui_set": bool((s.get("sessionid") or "").strip()),
-                    "target_idc": e["idc"], "mode": s.get("mode") or "auto", "consent": bool(s.get("consent")),
+                    "target_idc": e["idc"], "mode": s.get("mode") or "auto",
                     "problem": problem, "source": "ui" if e["from_ui"] else ("env" if e["sid"] else "")},
         "sign": {"configured": bool(key), "masked": mask(key), "ui_set": bool((d.get("sign_api_key") or "").strip())},
         "access_password": {"set": bool(pw), "ui_set": bool((d.get("access_password") or "").strip())},

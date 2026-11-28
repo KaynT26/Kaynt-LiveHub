@@ -53,15 +53,10 @@ SAMPLE_EVERY = 10          # giây / 1 điểm trên biểu đồ
 MAX_SAMPLES = 360          # 1 giờ
 MAX_RECENT = 300           # số sự kiện giữ lại cho người mở trang sau
 MAX_ROOMS = int(os.environ.get("MAX_ROOMS", "12"))
-# Nối tiếp phiên khi kết nối lại (tính từ lần cuối phòng có hoạt động thật):
-#   <= RESUME_AUTO_MINUTES          -> tự nối tiếp phiên cũ (giữ số liệu, feed, bảng xếp hạng, file log)
-#   lâu hơn                         -> hiện hộp thoại hỏi: OK = đồng bộ (nối tiếp) phiên cũ, hoặc phiên mới
-#   RESUME_ASK_MINUTES > 0          -> quá số phút này thì không hỏi nữa, tự tạo phiên mới (mặc định 0 = luôn hỏi)
-RESUME_AUTO_MIN = float(os.environ.get("RESUME_AUTO_MINUTES", "60"))
-RESUME_ASK_MIN = float(os.environ.get("RESUME_ASK_MINUTES", "0")) or float("inf")
 SESS_DIR = os.path.join(BASE_DIR, "data", "sessions")   # trạng thái phiên mỗi phòng (để mở lại app vẫn nối tiếp được)
 SAVE_EVERY = 30            # giây / 1 lần lưu trạng thái phiên
 START_STAGGER = float(os.environ.get("START_STAGGER", "2"))   # giây giữa 2 phòng khi Bắt đầu tất cả
+AUTO_RESUME_WINDOW_SECONDS = 10 * 60
 MAX_TRACKED_USERS = 50000
 # BarrageEvent.msg_type -> loại thông báo nổi bật (chỉ lấy loại gắn với 1 người dùng)
 BARRAGE_KINDS = {9: "entrance", 11: "fan_entrance", 15: "enigma_entrance",
@@ -96,10 +91,6 @@ def session_config() -> Dict[str, Any]:
     problem = ""
     if sid and not idc:
         problem = "Thiếu tt-target-idc (nhập trong Cài đặt)"
-    elif sid and not e["consent"]:
-        problem = "Chưa tick đồng ý gửi sessionid tới máy chủ ký Euler Stream (trong Cài đặt)"
-    if sid and e["consent"]:
-        os.environ["WHITELIST_AUTHENTICATED_SESSION_ID_HOST"] = SIGN_HOST
     return {
         "configured": bool(sid),
         "ready": bool(sid) and not problem and mode != "off",
@@ -110,6 +101,74 @@ def session_config() -> Dict[str, Any]:
         "_sid": sid,
         "_idc": idc,
     }
+
+
+async def _fetch_room_info(
+    client: TikTokLiveClient,
+    room_id: str,
+    cfg: Dict[str, Any],
+    proxy: Any,
+    authenticated: bool,
+) -> Dict[str, Any]:
+    cookies = {}
+    if authenticated:
+        sid = cfg["_sid"]
+        cookies = {
+            "sessionid": sid,
+            "sessionid_ss": sid,
+            "sid_tt": sid,
+            "tt-target-idc": cfg["_idc"],
+        }
+    params = dict(client.web.params)
+    params["room_id"] = room_id
+    params["user_is_login"] = "true" if authenticated else "false"
+    async with httpx.AsyncClient(
+        proxy=proxy,
+        headers=client.web.headers,
+        cookies=cookies,
+        timeout=httpx.Timeout(15.0),
+    ) as request:
+        response = await request.get(
+            "https://webcast.tiktok.com/webcast/room/info/",
+            params=params,
+        )
+    if response.status_code in (401, 403):
+        raise AgeRestrictedError(f"TikTok rejected room info request ({response.status_code})")
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as ex:
+        raise RuntimeError("TikTok trả dữ liệu room-info không hợp lệ.") from ex
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        raise RuntimeError("TikTok không trả thông tin room.")
+    if "prompts" in data or len(data) <= 1:
+        raise AgeRestrictedError("TikTok yêu cầu xác thực để lấy thông tin room.")
+    return data
+
+
+async def _fetch_room_info_for_connection(
+    client: TikTokLiveClient,
+    room_id: str,
+    cfg: Dict[str, Any],
+    proxy: Any,
+) -> tuple[Dict[str, Any], bool]:
+    use_session = cfg["mode"] == "always" and cfg["configured"]
+    if use_session:
+        if cfg["problem"]:
+            raise RuntimeError(cfg["problem"])
+        return await _fetch_room_info(client, room_id, cfg, proxy, authenticated=True), True
+
+    try:
+        return await _fetch_room_info(client, room_id, cfg, proxy, authenticated=False), False
+    except AgeRestrictedError:
+        if cfg["mode"] == "off":
+            raise RuntimeError("Live giới hạn độ tuổi nhưng sessionid đang tắt trong Cài đặt.")
+        if not cfg["configured"]:
+            raise RuntimeError("Live giới hạn độ tuổi; cần cấu hình sessionid trong Cài đặt.")
+        if cfg["problem"]:
+            raise RuntimeError(f"Live giới hạn độ tuổi; sessionid chưa dùng được: {cfg['problem']}")
+        return await _fetch_room_info(client, room_id, cfg, proxy, authenticated=True), True
 
 
 def _mask(v: str) -> str:
@@ -408,14 +467,8 @@ def _legacy_previous(unique_id: str) -> Optional[Dict[str, Any]]:
                  if n.startswith(unique_id + "_") and n.endswith(".jsonl") and n[len(unique_id) + 1:][:1].isdigit()]
     except OSError:
         return None
-    oldest = time.time() - RESUME_ASK_MIN * 60
     for n in sorted(names, reverse=True)[:40]:
         path = os.path.join(LOG_DIR, n)
-        try:
-            if os.path.getmtime(path) < oldest:
-                break
-        except OSError:
-            continue
         ts = _last_activity_in_log(path)
         if ts:
             return {"where": "disk", "last_active": ts, "log_path": path, "state": {}, "stats": {}}
@@ -618,23 +671,20 @@ class LiveSession:
         return _legacy_previous(self.unique_id)
 
     def plan_start(self, choice: str = "auto") -> Dict[str, Any]:
-        """choice: auto (theo khoảng cách thời gian) | resume | new  ->  mode: resume | new | ask"""
+        """Tự ghép phiên trước dưới 10 phút; phiên cũ hơn cần chọn resume hoặc new."""
         prev = self.previous()
         if not prev:
             return {"mode": "new", "prev": None, "info": None}
         gap = max(0.0, time.time() - prev["last_active"])
         ps = prev.get("stats") or {}
         info = {"gap": int(gap), "gap_text": fmt_gap(gap), "last_active": prev["last_active"],
-                "auto_minutes": RESUME_AUTO_MIN,
                 "stats": {k: int(ps.get(k) or 0) for k in ("comments", "diamonds", "gifts", "likes", "joins", "follows")}}
         if choice in ("resume", "new"):
             mode = choice
-        elif gap <= RESUME_AUTO_MIN * 60:
+        elif gap < AUTO_RESUME_WINDOW_SECONDS:
             mode = "resume"
-        elif gap <= RESUME_ASK_MIN * 60:
-            mode = "ask"
         else:
-            mode = "new"
+            mode = "ask"
         return {"mode": mode, "prev": prev, "info": info}
 
     def load_previous(self, prev: Dict[str, Any]) -> None:
@@ -699,7 +749,23 @@ class LiveSession:
 
     async def start(self, choice: str = "auto") -> Dict[str, Any]:
         """Kết nối phòng. Nếu phiên trước còn mới -> nối tiếp thay vì xoá hết số liệu."""
+        was_waiting_for_choice = self.status == "choose" and choice in ("resume", "new")
         await self.stop(silent=True)
+        live_checked = False
+        if not was_waiting_for_choice:
+            try:
+                live_checked = await self._check_live()
+            except Exception as ex:
+                with self._lock:
+                    self.choice_info = None
+                message = f"Không kiểm tra được trạng thái live: {type(ex).__name__}: {str(ex)[:180]}"
+                self._set_status("error", message)
+                return {"need_choice": False, "error": message}
+            if not live_checked:
+                with self._lock:
+                    self.choice_info = None
+                self._set_status("offline", f"@{self.unique_id} hiện không live")
+                return {"need_choice": False, "offline": True}
         loop = asyncio.get_running_loop()
         plan = await loop.run_in_executor(None, self.plan_start, choice)
         info = plan["info"]
@@ -731,8 +797,16 @@ class LiveSession:
         self._log_fp = open(log_path, "a", encoding="utf-8", buffering=1)
         pre = f"Nối tiếp phiên cũ (cách đây {info['gap_text']}) – " if resumed else ""
         self._set_status("connecting", f"{pre}Đang kết nối @{self.unique_id}…")
-        self._runner = asyncio.ensure_future(self._run())
+        self._runner = asyncio.ensure_future(self._run(skip_initial_live_check=live_checked))
         return {"need_choice": False, "resumed": resumed}
+
+    async def _check_live(self) -> bool:
+        proxy = tiktok_proxy()
+        client = TikTokLiveClient(unique_id=self.unique_id, web_proxy=proxy, ws_proxy=proxy)
+        try:
+            return await client.web.fetch_is_live(unique_id=self.unique_id)
+        finally:
+            await client.web.close()
 
     async def stop(self, silent: bool = False) -> None:
         self._stop_requested = True
@@ -761,25 +835,25 @@ class LiveSession:
             self._log_fp = None
         self.save_state()
 
-    async def _run(self) -> None:
+    async def _run(self, skip_initial_live_check: bool = False) -> None:
         uid = self.unique_id
         attempts = 0
-        cfg = session_config()
+        should_check_live = not skip_initial_live_check
         try:
+            cfg = session_config()
             proxy = tiktok_proxy()
         except ValueError as ex:
             self._set_status("error", str(ex))
             return
-        # auto: chỉ dùng sessionid khi phòng giới hạn độ tuổi · always: luôn dùng · off: không dùng
-        self.using_session = cfg["mode"] == "always" and cfg["configured"]
+        self.using_session = False
         while not self._stop_requested:
             client = TikTokLiveClient(unique_id=uid, web_proxy=proxy, ws_proxy=proxy)
-            if self.using_session:
-                client.web.set_session(cfg["_sid"], cfg["_idc"] or None)
             self.client = client
-            self._bind(client)
+            self._bind(client, proxy)
             try:
-                task = await client.start(fetch_room_info=True)
+                fetch_live_check = should_check_live
+                should_check_live = True
+                task = await client.start(fetch_room_info=False, fetch_live_check=fetch_live_check)
                 attempts = 0
                 await task
             except asyncio.CancelledError:
@@ -791,27 +865,10 @@ class LiveSession:
                 self._set_status("error", f"Không tìm thấy @{uid} (hoặc TikTok đang chặn/captcha)")
                 return
             except AgeRestrictedError:
-                if not self.using_session and cfg["mode"] != "off" and cfg["configured"]:
-                    if cfg["problem"]:
-                        self._set_status("error", f"Phiên live giới hạn độ tuổi – sessionid chưa dùng được: {cfg['problem']}")
-                        return
-                    self.using_session = True
-                    self._push("system", None, {"text": "Phiên live giới hạn độ tuổi → thử lại bằng sessionid 🔐"})
-                    try:
-                        await client.web.close()
-                    except Exception:
-                        pass
-                    continue
-                if self.using_session:
-                    self._set_status("error", "Vẫn bị giới hạn độ tuổi dù dùng sessionid – sessionid hết hạn, "
-                                              "sai tt-target-idc, hoặc tài khoản chưa đủ 18 tuổi")
-                elif cfg["mode"] == "off" and cfg["configured"]:
-                    self._set_status("error", "Phiên live giới hạn độ tuổi – sessionid đang để chế độ Tắt (xem Cài đặt)")
-                else:
-                    self._set_status("error", "Phiên live giới hạn độ tuổi – cần nhập sessionid trong Cài đặt để xem")
+                self._set_status("error", "TikTok từ chối lấy thông tin phiên live.")
                 return
             except AuthenticatedWebSocketConnectionError:
-                self._set_status("error", "TikTokLive chặn gửi sessionid: cần tick ô đồng ý trong Cài đặt")
+                self._set_status("error", "TikTok từ chối kết nối WebSocket của phiên live.")
                 return
             except SignatureRateLimitError as ex:
                 has_key = bool(os.environ.get("SIGN_API_KEY", "").strip())
@@ -851,25 +908,36 @@ class LiveSession:
             await asyncio.sleep(wait)
 
     # -------------------------------------------------- event handlers
-    def _bind(self, client: TikTokLiveClient) -> None:
+    def _bind(self, client: TikTokLiveClient, proxy: Any) -> None:
         m = self
 
         @client.on(ConnectEvent)
         async def _on_connect(event: ConnectEvent):
             room_id = str(event.room_id)
+            room_info_error = ""
+            try:
+                room_info, m.using_session = await _fetch_room_info_for_connection(
+                    client, room_id, session_config(), proxy
+                )
+            except Exception as ex:
+                client.logger.exception("Không lấy được room-info trực tiếp từ TikTok cho @%s", event.unique_id)
+                room_info = None
+                room_info_error = f"Không lấy được link video từ TikTok: {str(ex)[:180]}"
             with m._lock:
-                m.room = _room_summary(client.room_info, event.unique_id)
+                m.room = _room_summary(room_info, event.unique_id)
                 m.room["room_id"] = room_id
-                m.streams = extract_streams(client.room_info)
+                m.streams = extract_streams(room_info)
                 if not m.stats["connected_at"]:
                     m.stats["connected_at"] = time.time()
                 m.last_active = time.time()
-                uc = (client.room_info or {}).get("user_count")
+                uc = (room_info or {}).get("user_count")
                 if uc:
                     m.stats["viewers"] = int(uc)
                     m.stats["viewers_peak"] = max(m.stats["viewers_peak"], int(uc))
             status_message = (f"Đã vào phòng live của @{event.unique_id} id={room_id}"
-                              + (" (đăng nhập bằng sessionid 🔐)" if m.using_session else ""))
+                              + (" (sessionid chỉ gửi trực tiếp tới TikTok 🔐)" if m.using_session else ""))
+            if room_info_error:
+                status_message += f" · {room_info_error}"
             try:
                 store.save_room_id(m.unique_id, room_id)
             except OSError:
