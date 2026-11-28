@@ -66,6 +66,36 @@ class SpecialModeStoreTests(unittest.TestCase):
         self.assertEqual(total, 1)
         self.assertEqual(users[0]["id"], "12345")
 
+    def test_user_history_saves_avatar_and_level_details_from_later_events(self) -> None:
+        store.record_seen_user({"id": "12345", "unique_id": "person"})
+        store.record_seen_user({
+            "id": "12345",
+            "avatar": "https://example.test/avatar.jpg",
+            "gift_level": 25,
+            "gift_icon": "https://example.test/level.png",
+            "fan": {"name": "Club", "level": 12, "icon": "https://example.test/club.png", "ignored": "value"},
+        })
+
+        user = store.user_history("12345")
+        self.assertEqual(user["avatar"], "https://example.test/avatar.jpg")
+        self.assertEqual(user["gift_level"], 25)
+        self.assertEqual(user["gift_icon"], "https://example.test/level.png")
+        self.assertEqual(user["fan"], {
+            "name": "Club", "level": 12, "icon": "https://example.test/club.png",
+        })
+
+    def test_user_id_lookup_and_refresh_follow_unique_id(self) -> None:
+        store.record_seen_user({"id": "12345", "unique_id": "@person", "nickname": "Person"})
+        store.save_trusted_user({"id": "12345"})
+
+        self.assertEqual(store.user_id_for_unique_id("PERSON"), "12345")
+        updated = store.refresh_user_history_id("12345", "67890", "person")
+
+        self.assertEqual(updated["id"], "67890")
+        self.assertEqual(updated["unique_id"], "person")
+        self.assertIsNone(store.user_history("12345"))
+        self.assertEqual(store.get()["trusted_users"][0]["id"], "67890")
+
     def test_trusted_user_uses_unique_id_and_country_from_history(self) -> None:
         store.record_seen_user({"id": "12345", "unique_id": "person", "nickname": "Person"})
         store.update_seen_user("12345", {"country": "VN"})

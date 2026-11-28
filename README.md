@@ -2,6 +2,23 @@
 
 Web app (Flask + TikTokLive) để theo dõi **nhiều phiên TikTok LIVE cùng lúc** theo thời gian thực:
 
+Giao diện React nằm trong `frontend/`; Flask phục vụ API và xác thực phiên. Trang đăng nhập React dùng `/api/auth`, `/api/login` và `/api/logout`. Khi build frontend và phục vụ cùng origin qua Nginx, không cần đặt `FRONTEND_URL`; biến này chỉ dùng nếu frontend được host riêng với backend.
+
+### Chạy frontend React độc lập
+
+Chạy backend LiveHub ở cổng 5000 như bình thường. Trong terminal khác:
+
+```bash
+cd frontend
+cp .env.example .env
+npm install
+npm run dev
+```
+
+Mở `http://localhost:5173`. Vite chuyển `/api`, `/video` và WebSocket sang `VITE_BACKEND_ORIGIN` (mặc định `http://127.0.0.1:5000`), nên không cần bật CORS cho chế độ phát triển.
+
+Để phục vụ bản build trên một origin riêng, đặt `VITE_API_BASE_URL` khi build frontend, khai báo đúng origin giao diện trong `FRONTEND_ORIGINS` của backend, ví dụ `https://live.example.com`, và đặt `FRONTEND_URL` để chuyển hướng sau đăng nhập. Sau đó chạy `npm run build`; file tĩnh nằm trong `frontend/dist/`.
+
 - **Nhiều phòng**: mỗi phòng một tab (xem chi tiết), tab **Tất cả** hiện lưới video nhỏ + số liệu + bình luận mới nhất của mọi phòng. Mặc định tối đa 12 phòng (`MAX_ROOMS`).
 - **Video live** phát ngay trên trang (FLV qua mpegts.js, Flask chuyển tiếp luồng để tránh lỗi CORS/Referer), chọn chất lượng HD/SD/LD…
 - **Hoạt động trực tiếp**: bình luận, quà (gộp combo đang chạy vào 1 dòng), theo dõi, chia sẻ, vào phòng, thả tim – có bộ lọc và ô tìm kiếm.
@@ -22,6 +39,7 @@ Web app (Flask + TikTokLive) để theo dõi **nhiều phiên TikTok LIVE cùng 
 - Đóng cửa sổ khi app đang chạy → thu xuống **khay hệ thống**; chuột phải biểu tượng → *Thoát* để tắt hẳn.
 
 Lần đầu `LiveHub.bat` tự tạo `.venv` (Python 3.11) và cài thư viện (PySide6 ~200 MB nên hơi lâu).
+Giao diện React cần chạy riêng: trong terminal khác, vào `frontend/`, chạy `npm install` một lần rồi `npm run dev -- --host 127.0.0.1`; đặt `FRONTEND_URL=http://127.0.0.1:5173` trong `.env` để backend chuyển hướng tới frontend.
 
 Chạy kiểu cũ (cửa sổ đen, không có cửa sổ điều khiển):
 
@@ -38,25 +56,47 @@ pip install -r requirements.txt
 python app.py
 ```
 
-## Chạy trên Linux (không giao diện)
+## Chạy trên Linux
 
-Không cần cửa sổ điều khiển, không cần bấm Bắt đầu: chạy là tự bật server web **và tự kết nối mọi phòng đã lưu**.
-Cần Python ≥ 3.11. Cài thư viện 1 lần (không cần PySide6):
-
-```bash
-pip install "TikTokLive==7.0.1" "Flask>=3.0" "flask-sock>=0.7" "httpx>=0.27" "python-dotenv>=1.0"
-```
+Cần Python ≥ 3.11, Node.js và npm. Tạo virtualenv để dependencies của backend không ảnh hưởng Python hệ thống:
 
 ```bash
-python3 headless.py                                # chạy, tự kết nối phòng đã lưu
-python3 headless.py --room fm.psycho,eclipse.fm2   # thêm phòng (lưu vào data/settings.json cho lần sau)
-python3 headless.py --list                         # xem phòng đã lưu
-python3 headless.py --remove fm.spacex             # xoá phòng
-python3 headless.py --port 8080 --host 127.0.0.1   # đổi cổng / chỉ cho máy này truy cập
-python3 headless.py --no-connect                   # chỉ bật server, kết nối phòng sau trên web
+cd /path/to/Kaynt-LiveHub
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install "TikTokLive==7.0.1" "Flask>=3.0" "flask-sock>=0.7" "httpx>=0.27" "python-dotenv>=1.0"
 ```
 
-Dừng bằng **Ctrl+C** hoặc `kill` – các phòng được ngắt gọn.
+Mở terminal thứ nhất để chạy backend (không tự kết nối các room đã lưu):
+
+```bash
+cd /path/to/Kaynt-LiveHub
+source .venv/bin/activate
+python3 headless.py --no-connect
+```
+
+Mở terminal thứ hai để chạy frontend React độc lập:
+
+```bash
+cd /path/to/Kaynt-LiveHub/frontend
+cp .env.example .env
+npm install
+npm run dev -- --host 0.0.0.0
+```
+
+Mở `http://localhost:5173`. Vite proxy các request API tới backend `http://127.0.0.1:5000`. Dừng frontend và backend riêng bằng **Ctrl+C** ở từng terminal.
+
+Các lệnh quản lý backend:
+
+```bash
+python3 headless.py                               # chạy backend và tự kết nối phòng đã lưu
+python3 headless.py --room fm.psycho,eclipse.fm2  # thêm phòng (lưu vào data/settings.json)
+python3 headless.py --list                        # xem phòng đã lưu
+python3 headless.py --remove fm.spacex            # xoá phòng
+python3 headless.py --port 8080 --host 127.0.0.1  # đổi cổng / chỉ cho máy này truy cập
+```
+
+Backend headless không cần cửa sổ điều khiển; dừng bằng **Ctrl+C**.
 Mỗi 5 phút in tình trạng các phòng ra màn hình (`--status-every 60` để đổi, `0` để tắt).
 sessionid / API key / mật khẩu lấy từ `.env` và `data/settings.json` như bản Windows (có thể copy nguyên `data/settings.json` từ máy Windows sang).
 Mở cho máy khác vào (`HOST=0.0.0.0`) thì **phải đặt `ACCESS_PASSWORD`** trong `.env`; người dùng sẽ thấy trang đăng nhập Kaynt LiveHub thay cho hộp thoại Basic Auth của trình duyệt. Đặt thêm `SECRET_KEY` ổn định để giữ phiên qua lần khởi động lại; đặt `SESSION_COOKIE_SECURE=true` khi chạy sau HTTPS.
@@ -72,18 +112,29 @@ journalctl -u livehub -f                  # xem log
 
 ### Đưa lên VPS bằng Nginx
 
-File cấu hình mẫu ở [`nginx.conf`](./nginx.conf) chuyển tiếp HTTP, SSE và WebSocket video tới app trên cổng `5000`.
+Build frontend rồi chép nội dung `frontend/dist/` vào `/var/www/live-hub`. Cấu hình mẫu [`nginx.conf`](./nginx.conf) phục vụ frontend từ thư mục đó (các route React như `/login` trả về `index.html`) và chuyển `/api/`, `/video/`, `/ws/` về Flask trên cổng `5000`.
 
-1. Trong `.env`, đặt `HOST=127.0.0.1`, `PORT=5000`, `ACCESS_PASSWORD` thành mật khẩu mạnh và `SECRET_KEY` thành giá trị riêng, ổn định (tạo bằng `python3 -c "import secrets; print(secrets.token_hex(32))"`). Không mở cổng `5000` ra Internet.
-2. Sao chép file cấu hình vào `/etc/nginx/conf.d/kaynt-livehub.conf`. Đổi `server_name _;` thành domain của bạn nếu có domain.
-3. Chạy app bằng `python3 headless.py` hoặc service riêng; kiểm tra và nạp lại Nginx:
+1. Build và chép frontend:
 
    ```bash
+   npm --prefix frontend run build
+   sudo mkdir -p /var/www/live-hub
+   sudo cp -r frontend/dist/. /var/www/live-hub/
+   ```
+
+2. Trong `.env`, đặt `HOST=127.0.0.1`, `PORT=5000`, `ACCESS_PASSWORD` thành mật khẩu mạnh và `SECRET_KEY` thành giá trị riêng, ổn định. Không cần đặt `FRONTEND_URL` hoặc `FRONTEND_ORIGINS` khi Nginx phục vụ build và proxy API cùng domain. Không mở cổng `5000` ra Internet.
+3. Sao chép cấu hình vào `/etc/nginx/sites-available/live-hub.kaynt.cloud`, bật site, rồi kiểm tra và nạp lại Nginx:
+
+   ```bash
+   sudo cp nginx.conf /etc/nginx/sites-available/live-hub.kaynt.cloud
+   sudo ln -sfn /etc/nginx/sites-available/live-hub.kaynt.cloud /etc/nginx/sites-enabled/live-hub.kaynt.cloud
    sudo nginx -t
    sudo systemctl reload nginx
    ```
 
-4. Cấu hình HTTPS cho domain (ví dụ Certbot); sau khi HTTPS hoạt động, đặt `SESSION_COOKIE_SECURE=true` trong `.env` rồi khởi động lại app.
+4. Chạy app bằng `python3 headless.py` hoặc service riêng.
+
+5. Cấu hình HTTPS cho domain; sau khi HTTPS hoạt động, đặt `SESSION_COOKIE_SECURE=true` trong `.env` rồi khởi động lại app.
 
 Có thể dùng PM2 thay systemd để quản lý tiến trình. Cài PM2 (`npm install -g pm2`), sau đó từ thư mục dự án:
 
@@ -123,6 +174,8 @@ Tạo key tại https://www.eulerstream.com → dán vào `SIGN_API_KEY=` trong 
 
 User mới được lưu một lần vào lịch sử đặc biệt (ID, unique_id, tên, lần đầu thấy); LiveHub tra quốc gia qua `/api/user-basic` và tương thích route cũ `/api/joinwatch/user-basic`. Nút **Check user** gọi `/api/check-user/api-key` (tương thích route cũ `/api/special-user-check/api-key`). Kaynt key cần quyền `user.check_user` cho chức năng check và quyền Join Watch cho tra hồ sơ/quốc gia; nếu thiếu quyền hoặc device ID không khớp, LiveHub hiển thị lỗi từ API. Sau khi đổi `.env`, khởi động lại LiveHub để nạp `KAYNT_KEY`.
 
+Khi block user, LiveHub ưu tiên numeric ID đã lưu theo `unique_id`. Nếu block thất bại, giao diện hỏi trước khi tra lại `numeric_user_id` qua Euler Stream và thử lại các room lỗi.
+
 ### sessionid – xem live giới hạn độ tuổi
 
 1. Mở Chrome đã đăng nhập tiktok.com → F12 → **Application → Cookies → https://www.tiktok.com**.
@@ -138,7 +191,9 @@ User mới được lưu một lần vào lịch sử đặc biệt (ID, unique_
 
 | Biến | Ý nghĩa |
 |---|---|
-| `PORT` / `HOST` | Cổng / địa chỉ web (mặc định `5000` / `0.0.0.0` = mở cho WiFi). |
+| `PORT` / `HOST` | Cổng / địa chỉ API (mặc định `5000` / `0.0.0.0` = mở cho WiFi). |
+| `FRONTEND_URL` | Tuỳ chọn: origin React frontend nếu backend cần chuyển hướng sang frontend host riêng. Không cần khi Nginx phục vụ build cùng origin. |
+| `FRONTEND_ORIGINS` | Tuỳ chọn: danh sách origin được gọi API trực tiếp, phân tách bằng dấu phẩy; không cần khi frontend và API cùng origin hoặc dùng Vite proxy. |
 | `TIKTOK_PROXY` | Proxy đi ra cho kết nối HTTP/WebSocket TikTok, tải video và yêu cầu quản trị; hỗ trợ `http://`, `https://`, `socks5://`. Để trống để kết nối trực tiếp. |
 | `SECRET_KEY` | Khoá bí mật ký cookie đăng nhập; tạo bằng `python -c "import secrets; print(secrets.token_hex(32))"` và giữ kín, ổn định trên VPS. |
 | `SESSION_COOKIE_SECURE` | Đặt `true` nếu truy cập qua HTTPS để cookie chỉ được gửi trên kết nối bảo mật. |
@@ -149,10 +204,11 @@ User mới được lưu một lần vào lịch sử đặc biệt (ID, unique_
 ## Cấu trúc
 
 ```
-app.py            Flask: trang web, REST API, SSE /api/events, proxy video /video/<q>.flv
+app.py            Flask: REST API, SSE /api/events, proxy video /video/<q>.flv
 live_manager.py   Chạy TikTokLiveClient trong asyncio loop riêng, gom sự kiện + thống kê
-templates/        index.html
-static/           app.js, style.css, vendor/mpegts.js
+frontend/         React + Vite frontend độc lập
+templates/        login.html
+static/           login.css
 ```
 
 API:

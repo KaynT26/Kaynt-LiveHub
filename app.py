@@ -16,7 +16,7 @@ import socket
 import threading
 import time
 from datetime import timedelta
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 from dotenv import load_dotenv
@@ -102,8 +102,10 @@ def _is_local() -> bool:
 @app.before_request
 def require_password():
     """Require a browser login whenever ACCESS_PASSWORD is configured."""
+    if request.method == "OPTIONS":
+        return Response(status=204)
     pw = _password()
-    if not pw or request.endpoint in {"login", "static"}:
+    if not pw or request.endpoint in {"login", "api_auth", "api_login", "static"}:
         return None
     if session.get("authenticated") is True:
         return None
@@ -112,6 +114,23 @@ def require_password():
     if request.path.startswith(("/video/", "/ws/")):
         return Response("Vui lòng đăng nhập lại.", 401)
     return redirect(url_for("login", next=request.full_path.rstrip("?")))
+
+
+@app.after_request
+def allow_frontend_origin(response: Response):
+    origin = request.headers.get("Origin", "")
+    allowed_origins = {
+        value.strip().rstrip("/")
+        for value in os.environ.get("FRONTEND_ORIGINS", "").split(",")
+        if value.strip()
+    }
+    if origin and origin.rstrip("/") in allowed_origins:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+        response.headers.add("Vary", "Origin")
+    return response
 
 
 def _csrf_token() -> str:
@@ -164,6 +183,51 @@ def logout():
         return "Phiên đăng xuất không hợp lệ. Tải lại trang và thử lại.", 400
     session.clear()
     return redirect(url_for("login") if _password() else url_for("index"))
+
+
+@app.get("/api/auth")
+def api_auth():
+    return jsonify({
+        "ok": True,
+        "required": bool(_password()),
+        "authenticated": session.get("authenticated") is True,
+        "csrf_token": _csrf_token(),
+    })
+
+
+@app.post("/api/login")
+def api_login():
+    password = _password()
+    if not password:
+        return jsonify({"ok": False, "error": "Đăng nhập bằng mật khẩu chưa được bật."}), 400
+    body = _body()
+    token = session.get("_csrf_token", "")
+    submitted = str(body.get("csrf_token") or "")
+    if not token or not hmac.compare_digest(str(token), submitted):
+        return jsonify({"ok": False, "error": "Phiên đăng nhập đã hết hạn. Vui lòng tải lại trang."}), 400
+    if not hmac.compare_digest(str(body.get("password") or "").encode(), password.encode()):
+        return jsonify({"ok": False, "error": "Mật khẩu không chính xác. Vui lòng thử lại."}), 401
+    target = _safe_next_url(str(body.get("next") or ""))
+    session.clear()
+    session["authenticated"] = True
+    session.permanent = True
+    return jsonify({
+        "ok": True,
+        "authenticated": True,
+        "csrf_token": _csrf_token(),
+        "next": target,
+    })
+
+
+@app.post("/api/logout")
+def api_logout():
+    body = _body()
+    token = session.get("_csrf_token", "")
+    submitted = str(body.get("csrf_token") or "")
+    if not token or not hmac.compare_digest(str(token), submitted):
+        return jsonify({"ok": False, "error": "Phiên đăng xuất không hợp lệ. Tải lại trang và thử lại."}), 400
+    session.clear()
+    return jsonify({"ok": True, "authenticated": False})
 
 
 def _err(ex: Exception, code: int = 400):
@@ -220,6 +284,47 @@ def _kaynt_user_basic(unique_id: str) -> dict:
         return _kaynt_post("/api/joinwatch/user-basic", {"unique_id": unique_id})
 
 
+def _euler_numeric_user_id(unique_id: str) -> str:
+    unique_id = str(unique_id or "").strip().lstrip("@")
+    if not unique_id:
+        raise ValueError("Thiếu unique_id của user")
+    try:
+        response = httpx.get(
+            f"https://api.eulerstream.com/tiktok/users/{quote(unique_id, safe='')}/profile/basic",
+            timeout=10.0,
+        )
+    except httpx.RequestError as ex:
+        raise RuntimeError("Không thể kết nối API Euler Stream để lấy user ID mới.") from ex
+    if response.is_error:
+        raise RuntimeError(f"API Euler Stream trả HTTP {response.status_code} khi lấy user ID.")
+    try:
+        data = response.json()
+    except ValueError as ex:
+        raise RuntimeError("API Euler Stream trả dữ liệu không hợp lệ.") from ex
+    def numeric_id(node: object) -> str:
+        if isinstance(node, dict):
+            candidate = str(node.get("numeric_user_id") or "").strip()
+            if candidate.isdigit():
+                return candidate
+            for key in ("data", "user", "profile", "extra_info"):
+                found = numeric_id(node.get(key))
+                if found:
+                    return found
+        elif isinstance(node, list):
+            for item in node:
+                found = numeric_id(item)
+                if found:
+                    return found
+        return ""
+
+    user_id = numeric_id(data)
+    if not user_id.isdigit():
+        code = str(data.get("code") or "") if isinstance(data, dict) else ""
+        message = data.get("message") if isinstance(data, dict) and code != "200" else ""
+        raise RuntimeError(str(message or "API Euler Stream không trả numeric_user_id hợp lệ cho unique_id này."))
+    return user_id
+
+
 def _kaynt_check_user(unique_id: str, include_profile: bool = True) -> dict:
     try:
         return _kaynt_post("/api/check-user/api-key", {
@@ -242,13 +347,25 @@ def _choice(b: dict) -> str:
 
 @app.get("/")
 def index():
-    return render_template("index.html", authenticated=bool(_password()), csrf_token=_csrf_token())
+    frontend_url = os.environ.get("FRONTEND_URL", "").strip()
+    if frontend_url:
+        return redirect(frontend_url)
+    return jsonify({
+        "ok": True,
+        "service": "Kaynt LiveHub API",
+        "message": "Serve the React build with Nginx or run the frontend in frontend/.",
+    })
 
 
 @app.get("/api/state")
 def api_state():
     return jsonify({**hub.snapshot(),
                     "special_mode": _special_public(),
+                    "auth": {
+                        "required": bool(_password()),
+                        "authenticated": session.get("authenticated") is True,
+                        "csrf_token": _csrf_token(),
+                    },
                     "lan": {"urls": lan_urls(), "password": bool(_password()),
                             "is_local": request.remote_addr in LOCAL_ADDRS}})
 
@@ -317,13 +434,53 @@ def _block_allowed() -> bool:
     return _is_local() or bool(_password())
 
 
+def _block_user_id(user_id: str, unique_id: str) -> str:
+    return store.user_id_for_unique_id(unique_id) or user_id
+
+
+@app.post("/api/user-id/lookup")
+def api_user_id_lookup():
+    unique_id = str(_body().get("unique_id") or "").strip().lstrip("@")
+    if not unique_id:
+        return jsonify({"ok": False, "error": "Nhập unique_id của user"}), 400
+    try:
+        user_id = _euler_numeric_user_id(unique_id)
+        previous_id = store.user_id_for_unique_id(unique_id) or user_id
+        user = store.refresh_user_history_id(previous_id, user_id, unique_id)
+    except Exception as ex:
+        app.logger.warning("Không thể tra user ID cho @%s: %s", unique_id, ex)
+        return _err(ex)
+    return jsonify({"ok": True, "user_id": user_id, "user": user})
+
+
+@app.post("/api/user-history/<user_id>/refresh-id")
+def api_user_history_refresh_id(user_id: str):
+    if not user_id.isdigit():
+        return jsonify({"ok": False, "error": "ID người dùng không hợp lệ"}), 400
+    body = _body()
+    current = store.user_history(user_id) or {}
+    unique_id = str(body.get("unique_id") or current.get("unique_id") or "").strip().lstrip("@")
+    if not unique_id:
+        return jsonify({"ok": False, "error": "Thiếu unique_id của user"}), 400
+    try:
+        new_id = _euler_numeric_user_id(unique_id)
+        user = store.refresh_user_history_id(user_id, new_id, unique_id)
+    except Exception as ex:
+        app.logger.warning("Không thể làm mới user ID cho @%s: %s", unique_id, ex)
+        return _err(ex)
+    return jsonify({"ok": True, "user_id": new_id, "user": user})
+
+
 @app.post("/api/rooms/<uid>/block-user")
 def api_block_user(uid: str):
     if not _block_allowed():
         return jsonify({"ok": False, "error": "Chỉ máy chạy app (hoặc máy WiFi khi đã đặt mật khẩu) được quản trị phòng"}), 403
-    user_id = str(_body().get("user_id") or "").strip()
+    body = _body()
+    user_id = str(body.get("user_id") or "").strip()
+    unique_id = str(body.get("unique_id") or "").strip().lstrip("@")
     if not user_id.isdigit():
         return jsonify({"ok": False, "error": "Thiếu user_id"}), 400
+    user_id = _block_user_id(user_id, unique_id)
     try:
         room_info = hub.room_ids(uid)
         room_id = room_info["room_id"]
@@ -336,7 +493,7 @@ def api_block_user(uid: str):
     except Exception as ex:
         app.logger.warning("Không thể chặn user %s trong phòng @%s: %s", user_id, uid, ex)
         return _err(ex)
-    return jsonify({"ok": True, "blocked_users": store.get().get("blocked_users", {})})
+    return jsonify({"ok": True, "user_id": user_id, "blocked_users": store.get().get("blocked_users", {})})
 
 
 @app.post("/api/rooms/<uid>/unblock-user")
@@ -398,7 +555,18 @@ def api_user_history_country(user_id: str):
     unique_id = str(body.get("unique_id") or "").strip().lstrip("@")[:80]
     nickname = str(body.get("nickname") or "").strip()[:80]
     if unique_id:
-        store.record_seen_user({"id": user_id, "unique_id": unique_id, "nickname": nickname})
+        user_data = {
+            "id": user_id,
+            "unique_id": unique_id,
+            "nickname": nickname,
+        }
+        for key in (
+            "avatar", "gift_level", "gift_icon", "gift_bg", "fan", "rank",
+            "rank_icon", "rank_bg", "followers", "following",
+        ):
+            if key in body:
+                user_data[key] = body[key]
+        store.record_seen_user(user_data)
 
     with _country_locks_guard:
         lock = _country_locks.setdefault(user_id, threading.Lock())
@@ -494,13 +662,25 @@ def api_trusted_user_remove(user_id: str):
 def api_special_block_user():
     if not _block_allowed():
         return jsonify({"ok": False, "error": "Chỉ máy chạy app (hoặc máy WiFi khi đã đặt mật khẩu) được quản trị phòng"}), 403
-    user_id = str(_body().get("user_id") or "").strip()
+    body = _body()
+    user_id = str(body.get("user_id") or "").strip()
+    unique_id = str(body.get("unique_id") or "").strip().lstrip("@")
     if not user_id.isdigit():
         return jsonify({"ok": False, "error": "Thiếu user_id"}), 400
 
     selected = store.get().get("special_rooms", [])
     if not selected:
         return jsonify({"ok": False, "error": "Chưa chọn room nào trong Chế độ Đặc biệt"}), 400
+    requested_rooms = body.get("rooms")
+    if requested_rooms is not None:
+        if not isinstance(requested_rooms, list) or any(not isinstance(uid, str) for uid in requested_rooms):
+            return jsonify({"ok": False, "error": "Danh sách room cần thử lại không hợp lệ"}), 400
+        allowed = {str(uid).lower() for uid in selected}
+        requested = list(dict.fromkeys(uid.strip().lower() for uid in requested_rooms if uid.strip()))
+        if any(uid not in allowed for uid in requested):
+            return jsonify({"ok": False, "error": "Chỉ được thử lại room đã chọn trong Chế độ Đặc biệt"}), 400
+        selected = requested
+    user_id = _block_user_id(user_id, unique_id)
     statuses = []
     for uid in selected:
         try:
@@ -516,7 +696,7 @@ def api_special_block_user():
         except Exception as ex:
             app.logger.warning("Không thể chặn user %s trong phòng @%s: %s", user_id, uid, ex)
             statuses.append({"room": uid, "ok": False, "error": str(ex)})
-    return jsonify({"ok": True, "statuses": statuses, **_special_public()})
+    return jsonify({"ok": True, "user_id": user_id, "statuses": statuses, **_special_public()})
 
 
 @app.post("/api/special-mode/unblock-user")

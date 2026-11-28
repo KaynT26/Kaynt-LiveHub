@@ -11,3 +11,5 @@ recordings/
 _backup_1phong/
 data/
 .venv-linux/
+frontend/node_modules/
+frontend/dist/

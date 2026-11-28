@@ -24,6 +24,34 @@ class SpecialModeRouteTests(unittest.TestCase):
         self.path_patch.stop()
         self.temp_dir.cleanup()
 
+    def test_frontend_auth_api_logs_in_and_logs_out_with_csrf(self) -> None:
+        with patch.object(web, "_password", return_value="secret"):
+            auth_response = self.client.get("/api/auth")
+            self.assertEqual(auth_response.status_code, 200)
+            csrf_token = auth_response.get_json()["csrf_token"]
+
+            rejected = self.client.post(
+                "/api/login",
+                json={"password": "wrong", "csrf_token": csrf_token},
+            )
+            self.assertEqual(rejected.status_code, 401)
+            self.assertIn("Mật khẩu", rejected.get_json()["error"])
+
+            login_response = self.client.post(
+                "/api/login",
+                json={"password": "secret", "csrf_token": csrf_token, "next": "/"},
+            )
+            self.assertEqual(login_response.status_code, 200)
+            self.assertTrue(login_response.get_json()["authenticated"])
+            logout_response = self.client.post(
+                "/api/logout",
+                json={"csrf_token": login_response.get_json()["csrf_token"]},
+            )
+
+        self.assertEqual(logout_response.status_code, 200)
+        with self.client.session_transaction() as current_session:
+            self.assertNotIn("authenticated", current_session)
+
     def test_block_sync_targets_only_selected_rooms_and_reports_partial_failure(self) -> None:
         store.set_special_rooms(["alpha", "beta", "gamma"])
         room_ids = {"alpha": "room-a", "beta": "room-b", "gamma": "room-c"}
@@ -47,6 +75,69 @@ class SpecialModeRouteTests(unittest.TestCase):
         self.assertEqual(get_room.call_args_list, [call("alpha"), call("beta"), call("gamma")])
         self.assertEqual(run_call.call_count, 3)
         self.assertEqual(store.get()["blocked_users"], {"98765": ["alpha", "gamma"]})
+
+    def test_block_prefers_saved_id_for_matching_unique_id(self) -> None:
+        store.set_special_rooms(["alpha"])
+        store.record_seen_user({"id": "45678", "unique_id": "person"})
+
+        with (
+            patch.object(web, "_block_allowed", return_value=True),
+            patch.object(web.hub, "room_ids", return_value={"room_id": "room-a"}),
+            patch.object(web.hub, "_call") as run_call,
+            patch.object(web.moderation, "block_user", side_effect=lambda room_id, user_id: (room_id, user_id)),
+        ):
+            response = self.client.post(
+                "/api/special-mode/block-user",
+                json={"user_id": "98765", "unique_id": "@person"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(run_call.call_args.args[0], ("room-a", "45678"))
+        self.assertEqual(response.get_json()["user_id"], "45678")
+        self.assertEqual(store.get()["blocked_users"], {"45678": ["alpha"]})
+
+    def test_refresh_user_id_fetches_numeric_id_and_updates_user_history(self) -> None:
+        store.record_seen_user({"id": "12345", "unique_id": "person", "nickname": "Person"})
+        store.update_seen_user("12345", {"country": "VN"})
+        response_data = Mock()
+        response_data.is_error = False
+        response_data.json.return_value = {
+            "code": 200,
+            "user": {"unique_id": "person", "extra_info": {"numeric_user_id": "67890"}},
+        }
+
+        with patch.object(web.httpx, "get", return_value=response_data) as euler:
+            response = self.client.post(
+                "/api/user-history/12345/refresh-id",
+                json={"unique_id": "@person"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["user_id"], "67890")
+        self.assertEqual(euler.call_args.args[0], "https://api.eulerstream.com/tiktok/users/person/profile/basic")
+        self.assertEqual(euler.call_args.kwargs["timeout"], 10.0)
+        self.assertIsNone(store.user_history("12345"))
+        self.assertEqual(store.user_history("67890")["country"], "VN")
+
+    def test_manual_unique_id_lookup_resolves_and_saves_numeric_id(self) -> None:
+        response_data = Mock()
+        response_data.is_error = False
+        response_data.json.return_value = {
+            "code": 200,
+            "message": "Successfully retrieved user.",
+            "user": {
+                "unique_id": "person",
+                "extra_info": {"numeric_user_id": "67890"},
+            },
+        }
+
+        with patch.object(web.httpx, "get", return_value=response_data) as euler:
+            response = self.client.post("/api/user-id/lookup", json={"unique_id": "@person"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["user_id"], "67890")
+        euler.assert_called_once()
+        self.assertEqual(store.user_history("67890")["unique_id"], "person")
 
     def test_unblock_sync_targets_selected_rooms_and_clears_successful_records(self) -> None:
         store.set_special_rooms(["alpha", "beta"])

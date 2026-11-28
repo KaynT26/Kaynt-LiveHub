@@ -176,6 +176,31 @@ def record_seen_user(user: Dict[str, Any]) -> bool:
         return False
     unique_id = str(user.get("unique_id") or "").strip().lstrip("@")[:80]
     nickname = str(user.get("nickname") or "").strip()[:80]
+    profile = {}
+    for key in ("avatar", "gift_icon", "gift_bg", "rank_icon", "rank_bg"):
+        value = user.get(key)
+        if value:
+            profile[key] = str(value).strip()[:1200]
+    for key in ("gift_level", "rank", "followers", "following"):
+        value = user.get(key)
+        if value is not None:
+            try:
+                profile[key] = int(value)
+            except (TypeError, ValueError):
+                pass
+    fan = user.get("fan")
+    if isinstance(fan, dict):
+        fan_profile = {}
+        for key in ("name", "icon", "bg"):
+            if fan.get(key):
+                fan_profile[key] = str(fan[key]).strip()[:1200]
+        if fan.get("level") is not None:
+            try:
+                fan_profile["level"] = int(fan["level"])
+            except (TypeError, ValueError):
+                pass
+        if fan_profile:
+            profile["fan"] = fan_profile
     now = time.time()
     with _lock:
         if not _data:
@@ -186,6 +211,10 @@ def record_seen_user(user: Dict[str, Any]) -> bool:
             changed = False
             for key, value in (("unique_id", unique_id), ("nickname", nickname)):
                 if value and not existing.get(key):
+                    existing[key] = value
+                    changed = True
+            for key, value in profile.items():
+                if existing.get(key) != value:
                     existing[key] = value
                     changed = True
             if changed:
@@ -199,6 +228,7 @@ def record_seen_user(user: Dict[str, Any]) -> bool:
             "first_seen": now,
             "country_checked_at": None,
             "country_error": "",
+            **profile,
         }
         _write_locked()
         return True
@@ -240,6 +270,65 @@ def update_seen_user(user_id: str, values: Dict[str, Any]) -> Dict[str, Any]:
 def user_history(user_id: str = "") -> Dict[str, Any] | None:
     history = get().get("user_history", {})
     return history.get(str(user_id)) if user_id else history
+
+
+def user_id_for_unique_id(unique_id: str) -> str:
+    normalized = str(unique_id or "").strip().lstrip("@").lower()
+    if not normalized:
+        return ""
+    matches = [
+        user for user in get().get("user_history", {}).values()
+        if (str(user.get("id") or "").isdigit()
+            and str(user.get("unique_id") or "").strip().lstrip("@").lower() == normalized)
+    ]
+    if not matches:
+        return ""
+    user = max(matches, key=lambda item: float(item.get("first_seen") or 0))
+    return str(user.get("id") or "")
+
+
+def refresh_user_history_id(old_id: str, new_id: str, unique_id: str) -> Dict[str, Any]:
+    old_id = str(old_id or "").strip()
+    new_id = str(new_id or "").strip()
+    normalized = str(unique_id or "").strip().lstrip("@")[:80]
+    if not new_id.isdigit() or not normalized:
+        raise ValueError("ID hoặc unique_id người dùng không hợp lệ")
+
+    def fn(d: Dict[str, Any]) -> None:
+        history = d.setdefault("user_history", {})
+        matching_ids = [
+            user_id for user_id, user in history.items()
+            if user_id == old_id
+            or str(user.get("unique_id") or "").strip().lstrip("@").lower() == normalized.lower()
+        ]
+        user = history.get(new_id) or {
+            "id": new_id,
+            "unique_id": normalized,
+            "nickname": "",
+            "country": "",
+            "first_seen": time.time(),
+            "country_checked_at": None,
+            "country_error": "",
+        }
+        for user_id in matching_ids:
+            previous = history.pop(user_id, {})
+            for key, value in previous.items():
+                if key not in user or not user[key]:
+                    user[key] = value
+        user.update({"id": new_id, "unique_id": normalized})
+        history[new_id] = user
+
+        for trusted in d.get("trusted_users", []):
+            if (str(trusted.get("id") or "") in matching_ids
+                    or str(trusted.get("unique_id") or "").strip().lstrip("@").lower() == normalized.lower()):
+                trusted["id"] = new_id
+                trusted["unique_id"] = normalized
+                for key in ("nickname", "country"):
+                    if user.get(key):
+                        trusted[key] = user[key]
+
+    update(fn)
+    return get()["user_history"][new_id]
 
 
 def search_user_history(
