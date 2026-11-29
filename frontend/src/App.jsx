@@ -7,9 +7,9 @@ import {
 import ReactCountryFlag from "react-country-flag";
 import { Virtuoso } from "react-virtuoso";
 import { api, apiUrl } from "./api.js";
+import { aggregateRoomEvents, appendRoomEvent, MAX_EVENTS } from "./activity-events.js";
 
 const SPECIAL = "__special__";
-const MAX_EVENTS = 180;
 const EVENT_FILTERS = [
   { key: "all", label: "Tất cả" },
   { key: "comment", label: "Bình luận" },
@@ -58,7 +58,7 @@ const STATUS = {
 function roomFromSnapshot(snapshot) {
   return {
     ...snapshot,
-    events: snapshot.recent || [],
+    events: aggregateRoomEvents(snapshot.recent || []),
     stats: snapshot.stats || {},
     top_gifters: snapshot.top_gifters || [],
     live_rank: snapshot.live_rank || [],
@@ -105,7 +105,7 @@ function eventText(event) {
     case "share": return "đã chia sẻ";
     case "join": return "đã tham gia";
     case "leave": return "đã rời phòng";
-    case "like": return `đã thả ${formatNumber(event.count || 1)} tim`;
+    case "like": return `đã thả tim +${formatNumber(event.count || 1)}`;
     case "barrage": return event.text || "đã Tham Gia";
     default: return event.text || "Hoạt động";
   }
@@ -421,28 +421,89 @@ function RoomLiveFrame({ room }) {
 
 function VideoPlayer({ room, compact = false }) {
   const videoRef = useRef(null);
+  const playerPanelRef = useRef(null);
   const [quality, setQuality] = useState("");
   const [error, setError] = useState("");
+  const [inViewport, setInViewport] = useState(false);
+  const playbackRetries = useRef(0);
   const qualities = room.qualities || [];
-  const selectedQuality = qualities.includes(quality) ? quality : qualities[0];
+  const selectedQuality = qualities.includes(quality) ? quality : qualities[qualities.length - 1] || qualities[0];
   const videoElement = <video ref={videoRef} muted playsInline controls />;
 
   useEffect(() => {
+    const panel = playerPanelRef.current;
+    if (!panel) return undefined;
+    if (!("IntersectionObserver" in window)) {
+      setInViewport(true);
+      return undefined;
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      setInViewport(entry.isIntersecting);
+    }, { rootMargin: "120px", threshold: 0.01 });
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
     const video = videoRef.current;
-    if (!video || !selectedQuality) return undefined;
+    if (!video || !selectedQuality || !inViewport) return undefined;
     let player;
     let cancelled = false;
+    let stallTimer;
+    const clearStallTimer = () => {
+      window.clearTimeout(stallTimer);
+      stallTimer = undefined;
+    };
+    const handlePlaying = () => {
+      clearStallTimer();
+      playbackRetries.current = 0;
+      setError("");
+    };
+    const handleStall = () => {
+      if (video.paused || stallTimer) return;
+      stallTimer = window.setTimeout(() => {
+        stallTimer = undefined;
+        const qualityIndex = qualities.indexOf(selectedQuality);
+        const lowerQuality = qualities[qualityIndex + 1];
+        if (lowerQuality) {
+          setError(`Mạng chậm, đang chuyển video xuống ${lowerQuality.toUpperCase()}…`);
+          setQuality(lowerQuality);
+          return;
+        }
+        if (playbackRetries.current >= 3) {
+          setError("Luồng video vẫn bị gián đoạn. Hãy thử tải lại hoặc chọn room khác.");
+          return;
+        }
+        playbackRetries.current += 1;
+        setError(`Luồng bị chậm, đang kết nối lại (${playbackRetries.current}/3)…`);
+        if (player) {
+          player.unload();
+          player.load();
+          player.play().catch(() => setError("Không thể kết nối lại luồng video."));
+        }
+      }, 8000);
+    };
+    video.addEventListener("playing", handlePlaying);
+    video.addEventListener("waiting", handleStall);
+    video.addEventListener("stalled", handleStall);
     import("mpegts.js").then(({ default: mpegts }) => {
       if (cancelled) return;
       if (!mpegts.isSupported()) {
         setError("Trình duyệt không hỗ trợ phát video FLV.");
         return;
       }
+      const url = new URL(apiUrl(
+        `/ws/video/${encodeURIComponent(room.unique_id)}/${encodeURIComponent(selectedQuality)}`,
+      ), window.location.href);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
       player = mpegts.createPlayer({
         type: "flv",
-        url: apiUrl(`/video/${encodeURIComponent(room.unique_id)}/${encodeURIComponent(selectedQuality)}.flv`),
+        url: url.toString(),
         isLive: true,
-      }, { enableStashBuffer: false, stashInitialSize: 128 });
+      }, {
+        enableStashBuffer: true,
+        stashInitialSize: 384 * 1024,
+      });
       player.attachMediaElement(video);
       player.on(mpegts.Events.ERROR, (_type, detail) => setError(String(detail || "Không mở được video")));
       player.load();
@@ -450,6 +511,10 @@ function VideoPlayer({ room, compact = false }) {
     }).catch((err) => setError(`Không tải được trình phát video: ${err.message}`));
     return () => {
       cancelled = true;
+      clearStallTimer();
+      video.removeEventListener("playing", handlePlaying);
+      video.removeEventListener("waiting", handleStall);
+      video.removeEventListener("stalled", handleStall);
       if (player) {
         player.pause();
         player.unload();
@@ -457,10 +522,10 @@ function VideoPlayer({ room, compact = false }) {
         player.destroy();
       }
     };
-  }, [room.unique_id, selectedQuality]);
+  }, [inViewport, room.unique_id, selectedQuality]);
 
   return (
-    <section className={`video-panel ${compact ? "video-panel-compact" : ""}`}>
+    <section ref={playerPanelRef} className={`video-panel ${compact ? "video-panel-compact" : ""}`}>
       <div className="section-heading">
         <div><span className="eyebrow">LIVE PLAYER</span><h2>Phát trực tiếp</h2></div>
         <select value={selectedQuality || ""} onChange={(event) => { setError(""); setQuality(event.target.value); }}>
@@ -679,7 +744,7 @@ function DashboardApp() {
             return;
           } else if (type === "event") {
             setRooms((current) => current.map((item) => item.unique_id === uid
-              ? { ...item, events: [...item.events, data].slice(-MAX_EVENTS) } : item));
+              ? { ...item, events: appendRoomEvent(item.events, data) } : item));
           } else if (type === "stats") {
             setRooms((current) => current.map((item) => item.unique_id === uid
               ? { ...item, stats: data.stats || item.stats, top_gifters: data.top_gifters || [], live_rank: data.live_rank || [] }
@@ -933,7 +998,8 @@ function DashboardApp() {
   async function moderate(roomUid, action, entered, knownUniqueId = "") {
     let userId = entered;
     let uniqueId = knownUniqueId;
-    if (!/^\d+$/.test(entered)) {
+    const lookupByUniqueId = !/^\d+$/.test(entered);
+    if (lookupByUniqueId) {
       const found = await api("/api/user-id/lookup", {
         method: "POST", body: JSON.stringify({ unique_id: entered }),
       });
@@ -943,14 +1009,14 @@ function DashboardApp() {
     if (action === "block"
         && !await askFamilyBlockConfirmation(userId, uniqueId, roomUid ? `@${roomUid}` : "")) return false;
     const endpoint = `/api/rooms/${encodeURIComponent(roomUid)}/${action}-user`;
-    const payload = { user_id: userId, unique_id: uniqueId };
+    const payload = { user_id: userId };
     try {
       const result = await api(endpoint, { method: "POST", body: JSON.stringify(payload) });
       if (result.blocked_users) setSpecial((current) => ({ ...current, blocked_users: result.blocked_users }));
       notify(`${action === "block" ? "Đã chặn" : "Đã gỡ chặn"} ${uniqueId ? `@${uniqueId}` : `ID ${userId}`} trong @${roomUid}.`);
       return true;
     } catch (initialError) {
-      if (action !== "block" || !uniqueId
+      if (action !== "block" || !lookupByUniqueId || !uniqueId
           || !window.confirm(`Block thất bại. Lấy numeric_user_id mới cho @${uniqueId} rồi thử lại?`)) {
         throw initialError;
       }
@@ -958,7 +1024,7 @@ function DashboardApp() {
         method: "POST", body: JSON.stringify({ unique_id: uniqueId }),
       });
       const retried = await api(endpoint, {
-        method: "POST", body: JSON.stringify({ ...payload, user_id: String(fresh.user_id) }),
+        method: "POST", body: JSON.stringify({ user_id: String(fresh.user_id) }),
       });
       if (retried.blocked_users) setSpecial((current) => ({ ...current, blocked_users: retried.blocked_users }));
       notify(`Đã chặn @${uniqueId} bằng ID mới trong @${roomUid}.`);
@@ -1045,7 +1111,8 @@ function DashboardApp() {
     }
     let userId = entered.trim();
     let uniqueId = knownUniqueId;
-    if (!/^\d+$/.test(userId)) {
+    const lookupByUniqueId = !/^\d+$/.test(userId);
+    if (lookupByUniqueId) {
       const found = await api("/api/user-id/lookup", {
         method: "POST", body: JSON.stringify({ unique_id: userId }),
       });
@@ -1055,11 +1122,11 @@ function DashboardApp() {
     if (action === "block"
         && !await askFamilyBlockConfirmation(userId, uniqueId, `${special.rooms.length} room đã chọn`)) return false;
     let result = await api(`/api/special-mode/${action}-user`, {
-      method: "POST", body: JSON.stringify({ user_id: userId, unique_id: uniqueId }),
+      method: "POST", body: JSON.stringify({ user_id: userId }),
     });
     const failedInitially = action === "block"
       ? (result.statuses || []).filter((status) => !status.ok) : [];
-    if (failedInitially.length && uniqueId
+    if (failedInitially.length && lookupByUniqueId && uniqueId
         && window.confirm(`Block thất bại ở ${failedInitially.length} room. Lấy numeric_user_id mới cho @${uniqueId} rồi thử lại?`)) {
       const fresh = await api("/api/user-id/lookup", {
         method: "POST", body: JSON.stringify({ unique_id: uniqueId }),
@@ -1068,7 +1135,6 @@ function DashboardApp() {
         method: "POST",
         body: JSON.stringify({
           user_id: String(fresh.user_id),
-          unique_id,
           rooms: failedInitially.map((status) => status.room),
         }),
       });
@@ -1229,7 +1295,11 @@ function DashboardApp() {
         </div>
       </main>
       {profile && <UserProfileCard roomUid={profile.roomUid} user={profile.user}
-        special={special} onClose={() => setProfile(null)} onModerate={moderate}
+        special={special} moderationRoomUids={page === "special" ? special.rooms : null}
+        onClose={() => setProfile(null)}
+        onModerate={page === "special"
+          ? (_roomUid, action, entered, knownUniqueId) => moderateSelected(action, entered, knownUniqueId)
+          : moderate}
         onTrust={trustUser} onUntrust={untrustUser} notify={notify} />}
       {pendingRoomRemoval && <RoomDeleteDialog room={pendingRoomRemoval} busy={deletingRoom}
         onCancel={() => setPendingRoomRemoval(null)} onConfirm={removePendingRoom} />}
@@ -1538,8 +1608,9 @@ function ActivityRow({ event, onViewUser, compact = false, roomUid = "", roomInf
     || (event.kind === "barrage" && ["entrance", "fan_entrance", "enigma_entrance"].includes(event.sub))
     || (event.kind === "system" && /vào|rời|ra khỏi/i.test(event.text || ""));
   const rowType = event.kind === "gift" ? "is-gift"
-    : isArrival ? "is-arrival"
-      : isSystem ? "is-system" : "";
+    : event.kind === "like" ? "is-like"
+      : isArrival ? "is-arrival"
+        : isSystem ? "is-system" : "";
   const openProfile = () => onViewUser?.(user);
   const userName = isSystem
     ? <span className="activity-user">Thông báo</span>
@@ -1604,7 +1675,9 @@ function UserLevels({ user }) {
   );
 }
 
-function UserProfileCard({ roomUid, user, special, onClose, onModerate, onTrust, onUntrust, notify }) {
+function UserProfileCard({
+  roomUid, user, special, moderationRoomUids, onClose, onModerate, onTrust, onUntrust, notify,
+}) {
   const [detail, setDetail] = useState(null);
   const [history, setHistory] = useState(null);
   const [checkResult, setCheckResult] = useState(null);
@@ -1659,10 +1732,16 @@ function UserProfileCard({ roomUid, user, special, onClose, onModerate, onTrust,
 
   const profileUser = detail?.user || user;
   const trusted = isFamilyUser(user, special.trusted_users);
-  const blockedHere = (special.blocked_users?.[user.id] || [])
+  const blockedRooms = special.blocked_users?.[user.id] || [];
+  const blockedSelectedCount = (moderationRoomUids || []).filter((uid) => blockedRooms
+    .some((blockedUid) => String(blockedUid).toLowerCase() === String(uid).toLowerCase())).length;
+  const blockedHere = moderationRoomUids
+    ? blockedSelectedCount > 0
+    : blockedRooms
     .some((uid) => String(uid).toLowerCase() === String(roomUid || "").toLowerCase());
 
   async function moderate(action) {
+    if (action === "block") onClose();
     setBusy(action);
     try {
       await onModerate(roomUid, action, String(user.id), user.unique_id || "");
@@ -1737,7 +1816,9 @@ function UserProfileCard({ roomUid, user, special, onClose, onModerate, onTrust,
             <span>@{profileUser.unique_id || "—"}</span>
             <small>ID {user.id}</small>
             {blockedHere && <span className="profile-user-state is-blocked">
-              <Ban size={12} />Đã chặn trong room
+              <Ban size={12} />{moderationRoomUids
+                ? `Đã chặn ${blockedSelectedCount}/${moderationRoomUids.length} room đã chọn`
+                : "Đã chặn trong room"}
             </span>}
           </div>
           {profileUser.unique_id && <a className="profile-tiktok-link" href={`https://www.tiktok.com/@${encodeURIComponent(profileUser.unique_id)}`}
@@ -1769,9 +1850,12 @@ function UserProfileCard({ roomUid, user, special, onClose, onModerate, onTrust,
         </div>
         <div className="profile-actions">
           <button type="button" className={`button ${blockedHere ? "button-muted" : "button-danger"}`}
-            disabled={!roomUid || !!busy} onClick={() => moderate(blockedHere ? "unblock" : "block")}>
+            disabled={!roomUid || (moderationRoomUids && !moderationRoomUids.length) || !!busy}
+            onClick={() => moderate(blockedHere ? "unblock" : "block")}>
             {busy === (blockedHere ? "unblock" : "block") ? <LoaderCircle className="spin" size={14} /> : <Ban size={14} />}
-            {blockedHere ? "Gỡ chặn trong room" : "Chặn trong room"}
+            {moderationRoomUids
+              ? blockedHere ? "Gỡ chặn các room đã chọn" : "Chặn các room đã chọn"
+              : blockedHere ? "Gỡ chặn trong room" : "Chặn trong room"}
           </button>
           <button type="button" className={`button ${trusted ? "button-family is-active" : "button-muted"}`} disabled={!!busy}
             onClick={toggleTrusted}><Shield size={14} />{trusted ? "Người nhà" : "Đánh dấu người nhà"}</button>

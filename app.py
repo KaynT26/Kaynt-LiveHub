@@ -442,10 +442,6 @@ def _block_allowed() -> bool:
     return _is_local() or bool(_password())
 
 
-def _block_user_id(user_id: str, unique_id: str) -> str:
-    return store.user_id_for_unique_id(unique_id) or user_id
-
-
 @app.post("/api/user-id/lookup")
 def api_user_id_lookup():
     unique_id = str(_body().get("unique_id") or "").strip().lstrip("@")
@@ -485,10 +481,8 @@ def api_block_user(uid: str):
         return jsonify({"ok": False, "error": "Chỉ máy chạy app (hoặc máy WiFi khi đã đặt mật khẩu) được quản trị phòng"}), 403
     body = _body()
     user_id = str(body.get("user_id") or "").strip()
-    unique_id = str(body.get("unique_id") or "").strip().lstrip("@")
     if not user_id.isdigit():
         return jsonify({"ok": False, "error": "Thiếu user_id"}), 400
-    user_id = _block_user_id(user_id, unique_id)
     try:
         room_info = hub.room_ids(uid)
         room_id = room_info["room_id"]
@@ -733,7 +727,6 @@ def api_special_block_user():
         return jsonify({"ok": False, "error": "Chỉ máy chạy app (hoặc máy WiFi khi đã đặt mật khẩu) được quản trị phòng"}), 403
     body = _body()
     user_id = str(body.get("user_id") or "").strip()
-    unique_id = str(body.get("unique_id") or "").strip().lstrip("@")
     if not user_id.isdigit():
         return jsonify({"ok": False, "error": "Thiếu user_id"}), 400
 
@@ -749,7 +742,6 @@ def api_special_block_user():
         if any(uid not in allowed for uid in requested):
             return jsonify({"ok": False, "error": "Chỉ được thử lại room đã chọn trong Chế độ Đặc biệt"}), 400
         selected = requested
-    user_id = _block_user_id(user_id, unique_id)
     statuses = []
     for uid in selected:
         try:

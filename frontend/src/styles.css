@@ -195,6 +195,10 @@ h1, h2, p { margin: 0; }
 .activity-row { display: flex; align-items: center; gap: 11px; min-height: 60px; padding-left: 8px; border-bottom: 1px solid #202836; border-left: 2px solid transparent; }
 .activity-row.is-arrival { border-left-color: #458ee0; background: linear-gradient(90deg, rgba(47,143,234,.19), rgba(47,143,234,.045)); }
 .activity-row.is-gift { border-left-color: var(--amber); background: linear-gradient(90deg, rgba(235,174,61,.2), rgba(235,174,61,.05)); }
+.activity-row.is-like { border-left-color: #e58084; background: linear-gradient(90deg, rgba(229,128,132,.15), rgba(229,128,132,.035)); }
+.activity-row.is-like .activity-inline-text { color: #f0a0a5; }
+.activity-row.is-like .activity-inline-text,
+.activity-row.is-gift .activity-inline-text { animation: activity-count-bump .22s ease-out; transform-origin: left center; }
 .activity-row.is-system { border-left-color: var(--teal); }
 .activity-row:last-child { border-bottom: 0; }
 .special-activity-feed { display: flex; flex-direction: column; gap: 7px; padding: 8px; }
@@ -514,6 +518,11 @@ h1, h2, p { margin: 0; }
 .settings-actions small { color: #819091; font-size: 8px; }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+@keyframes activity-count-bump { from { transform: scale(.94); } to { transform: scale(1); } }
+@media (prefers-reduced-motion: reduce) {
+  .activity-row.is-like .activity-inline-text,
+  .activity-row.is-gift .activity-inline-text { animation: none; }
+}
 @media (max-width: 1050px) {
   .app-shell { grid-template-columns: 220px minmax(0, 1fr); }
   .page-content { padding-right: 21px; padding-left: 21px; }

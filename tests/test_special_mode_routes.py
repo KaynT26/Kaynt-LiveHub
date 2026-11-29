@@ -76,7 +76,7 @@ class SpecialModeRouteTests(unittest.TestCase):
         self.assertEqual(run_call.call_count, 3)
         self.assertEqual(store.get()["blocked_users"], {"98765": ["alpha", "gamma"]})
 
-    def test_block_prefers_saved_id_for_matching_unique_id(self) -> None:
+    def test_block_uses_provided_id_even_when_unique_id_has_a_saved_id(self) -> None:
         store.set_special_rooms(["alpha"])
         store.record_seen_user({"id": "45678", "unique_id": "person"})
 
@@ -92,9 +92,9 @@ class SpecialModeRouteTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(run_call.call_args.args[0], ("room-a", "45678"))
-        self.assertEqual(response.get_json()["user_id"], "45678")
-        self.assertEqual(store.get()["blocked_users"], {"45678": ["alpha"]})
+        self.assertEqual(run_call.call_args.args[0], ("room-a", "98765"))
+        self.assertEqual(response.get_json()["user_id"], "98765")
+        self.assertEqual(store.get()["blocked_users"], {"98765": ["alpha"]})
 
     def test_refresh_user_id_fetches_numeric_id_and_updates_user_history(self) -> None:
         store.record_seen_user({"id": "12345", "unique_id": "person", "nickname": "Person"})

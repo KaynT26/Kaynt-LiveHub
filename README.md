@@ -175,7 +175,7 @@ Tạo key tại https://www.eulerstream.com → dán vào `SIGN_API_KEY=` trong 
 
 User mới được lưu một lần vào lịch sử đặc biệt (ID, unique_id, tên, lần đầu thấy); LiveHub tra quốc gia qua `/api/user-basic` và tương thích route cũ `/api/joinwatch/user-basic`. Nút **Check user** gọi `/api/check-user/api-key` (tương thích route cũ `/api/special-user-check/api-key`). Kaynt key cần quyền `user.check_user` cho chức năng check và quyền Join Watch cho tra hồ sơ/quốc gia; nếu thiếu quyền hoặc device ID không khớp, LiveHub hiển thị lỗi từ API. Sau khi đổi `.env`, khởi động lại LiveHub để nạp `KAYNT_KEY`.
 
-Khi block user, LiveHub ưu tiên numeric ID đã lưu theo `unique_id`. Nếu block thất bại, giao diện hỏi trước khi tra lại `numeric_user_id` qua Euler Stream và thử lại các room lỗi.
+Khi block/gỡ block từ cửa sổ có sẵn thông tin user, LiveHub gửi trực tiếp numeric ID đó. Chỉ khi nhập `unique_id` thủ công, LiveHub mới tra numeric ID qua Euler Stream; nếu thao tác block với unique_id vừa tra bị lỗi, giao diện hỏi trước khi tra lại ID và thử lại.
 
 ### sessionid – xem live giới hạn độ tuổi
 
