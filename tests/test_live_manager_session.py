@@ -4,6 +4,7 @@ import asyncio
 import os
 import unittest
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import AsyncMock, patch
 
 import live_manager
@@ -33,7 +34,7 @@ class FakeAsyncClient:
     async def __aexit__(self, *_args) -> None:
         pass
 
-    async def get(self, url: str, *, params: dict) -> FakeResponse:
+    async def get(self, url: str, *, params: Optional[dict] = None) -> FakeResponse:
         self.url = url
         self.params = params
         return FakeResponse()
@@ -102,6 +103,65 @@ class RoomInfoRequestTests(unittest.TestCase):
         self.assertEqual(fetch.call_args_list[0].kwargs["authenticated"], False)
         self.assertEqual(fetch.call_args_list[1].kwargs["authenticated"], True)
 
+    def test_euler_room_info_uses_api_key_and_room_id(self) -> None:
+        with (
+            patch.object(live_manager.httpx, "AsyncClient", FakeAsyncClient),
+            patch.object(store, "effective_sign_key", return_value="euler-key"),
+        ):
+            room_info = asyncio.run(live_manager._fetch_euler_room_info("room/123"))
+
+        request = FakeAsyncClient.calls[0]
+        self.assertEqual(
+            request.url,
+            "https://api.eulerstream.com/webcast/rooms/room%2F123/room_info",
+        )
+        self.assertEqual(request.kwargs["headers"], {"x-api-key": "euler-key"})
+        self.assertNotIn("cookies", request.kwargs)
+        self.assertEqual(room_info["id"], "123")
+
+    def test_room_info_falls_back_to_euler_after_tiktok_timeout(self) -> None:
+        expected = {"id": "123", "stream_url": {}}
+        with (
+            patch.object(
+                live_manager,
+                "_fetch_room_info_for_connection",
+                new=AsyncMock(side_effect=live_manager.httpx.ConnectTimeout("TikTok timeout")),
+            ),
+            patch.object(
+                live_manager,
+                "_fetch_euler_room_info",
+                new=AsyncMock(return_value=expected),
+            ) as euler_fetch,
+        ):
+            result = asyncio.run(
+                live_manager._fetch_room_info_with_fallback(
+                    self.client, "123", {}, None
+                )
+            )
+
+        self.assertEqual(result, (expected, False))
+        euler_fetch.assert_awaited_once_with("123")
+
+    def test_room_info_fallback_reports_both_sources_when_both_fail(self) -> None:
+        with (
+            patch.object(
+                live_manager,
+                "_fetch_room_info_for_connection",
+                new=AsyncMock(side_effect=live_manager.httpx.ConnectTimeout("TikTok timeout")),
+            ),
+            patch.object(
+                live_manager,
+                "_fetch_euler_room_info",
+                new=AsyncMock(side_effect=RuntimeError("Euler timeout")),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "TikTok timeout.*Euler timeout"):
+                asyncio.run(
+                    live_manager._fetch_room_info_with_fallback(
+                        self.client, "123", {}, None
+                    )
+                )
+
     def test_signing_allowlist_is_cleared(self) -> None:
         with (
             patch.dict(os.environ, {"WHITELIST_AUTHENTICATED_SESSION_ID_HOST": "api.eulerstream.com"}),
@@ -109,6 +169,81 @@ class RoomInfoRequestTests(unittest.TestCase):
         ):
             store.apply_env()
             self.assertNotIn("WHITELIST_AUTHENTICATED_SESSION_ID_HOST", os.environ)
+
+
+class EventIOTests(unittest.TestCase):
+    def test_seen_user_history_is_not_written_on_event_loop(self) -> None:
+        calls = []
+
+        class Hub:
+            def publish(self, *_args) -> None:
+                calls.append(("publish",))
+
+            def run_in_executor(self, fn, *args) -> None:
+                calls.append(("io", fn, args))
+
+        live_session = live_manager.LiveSession(Hub(), "creator")
+        live_session._push(
+            "comment",
+            {"id": "123", "nickname": "Creator"},
+            {"text": "xin chào"},
+        )
+
+        io_calls = [call for call in calls if call[0] == "io"]
+        self.assertEqual(len(io_calls), 1)
+        self.assertIs(io_calls[0][1], store.record_seen_user)
+        self.assertTrue(any(call[0] == "publish" for call in calls))
+
+    def test_join_event_persists_room_visit(self) -> None:
+        calls = []
+
+        class Hub:
+            def publish(self, *_args) -> None:
+                pass
+
+            def run_in_executor(self, fn, *args) -> None:
+                calls.append((fn, args))
+
+        live_session = live_manager.LiveSession(Hub(), "creator")
+        live_session._push("join", {"id": "123", "unique_id": "viewer"}, {})
+
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][0], store.record_user_room_visit)
+        self.assertEqual(calls[0][1][:2], ({"id": "123", "unique_id": "viewer"}, "creator"))
+        self.assertIsInstance(calls[0][1][2], float)
+
+
+class ReconnectTests(unittest.IsolatedAsyncioTestCase):
+    async def test_normal_websocket_disconnect_uses_backoff(self) -> None:
+        class FakeClient:
+            def __init__(self) -> None:
+                self.web = SimpleNamespace(close=AsyncMock())
+
+            async def start(self, **_kwargs):
+                task = asyncio.get_running_loop().create_future()
+                task.set_result(None)
+                return task
+
+        hub = SimpleNamespace(publish=lambda *_args: None)
+        live_session = live_manager.LiveSession(hub, "creator")
+        wait_times = []
+
+        async def stop_after_second_retry(wait: float) -> None:
+            wait_times.append(wait)
+            if len(wait_times) == 2:
+                live_session._stop_requested = True
+
+        with (
+            patch.object(live_manager, "TikTokLiveClient", side_effect=lambda **_kwargs: FakeClient()),
+            patch.object(live_manager.LiveSession, "_bind"),
+            patch.object(live_manager, "session_config", return_value={}),
+            patch.object(live_manager, "tiktok_proxy", return_value=None),
+            patch.object(live_manager.asyncio, "sleep", side_effect=stop_after_second_retry) as sleep,
+        ):
+            await live_session._run(skip_initial_live_check=True)
+
+        self.assertEqual(wait_times, [5, 10])
+        self.assertEqual(sleep.await_count, 2)
 
 
 class ResumeChoiceTests(unittest.TestCase):

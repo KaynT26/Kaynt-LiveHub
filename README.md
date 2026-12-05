@@ -22,7 +22,7 @@ Mở `http://localhost:5173`. Vite chuyển `/api`, `/video` và WebSocket sang 
 - **Nhiều phòng**: mỗi phòng một tab (xem chi tiết), tab **Tất cả** hiện lưới video nhỏ + số liệu + bình luận mới nhất của mọi phòng. Mặc định tối đa 12 phòng (`MAX_ROOMS`).
 - **Video live** phát ngay trên trang (FLV qua mpegts.js, Flask chuyển tiếp luồng để tránh lỗi CORS/Referer), chọn chất lượng HD/SD/LD…
 - **Hoạt động trực tiếp**: bình luận, quà (gộp combo đang chạy vào 1 dòng), theo dõi, chia sẻ, vào phòng, thả tim – có bộ lọc và ô tìm kiếm.
-- **Chế độ Đặc biệt**: chọn room để xem video live, chat/quà chung và sự kiện người xem ở các khu riêng; block đồng bộ chỉ áp dụng với room đã chọn. Có danh sách người nhà, tìm nhanh lịch sử theo unique_id / tên / ID, quốc gia và check user Kaynt.
+- **Chế độ Đặc biệt**: chọn room để xem video live, chat/quà chung và sự kiện người xem ở các khu riêng; block áp dụng lên room đã chọn hoặc mở hộp chọn room nếu chưa chọn. Lịch sử người xem hiển thị room đã vào, lần vào gần nhất và số lượt (ghi nhận từ khi bật theo dõi này). Mục kiểm duyệt được gộp vào lịch sử; có danh sách người nhà, tìm nhanh theo unique_id / tên / ID, quốc gia và check user Kaynt.
 - **Thống kê**: người xem (và đỉnh), bình luận, kim cương/quà, lượt thích, vào phòng, theo dõi/chia sẻ, thời gian đã theo dõi.
 - **Biểu đồ diễn biến** (mỗi 10 giây một điểm, giữ 1 giờ): người xem, bình luận, tim, kim cương.
 - **Top tặng quà / Top bình luận**.
@@ -123,6 +123,8 @@ Build frontend rồi chép nội dung `frontend/dist/` vào `/var/www/live-hub`.
    sudo cp -r frontend/dist/. /var/www/live-hub/
    ```
 
+   Trên Windows hoặc Linux, cài Python 3, Node.js/npm và OpenSSH; cấu hình alias `kaynt-server-01` trong SSH config của máy đang chạy script, rồi chạy `python deploy.py` từ thư mục dự án. Script build frontend, đóng gói `frontend/dist/`, tải lên qua `scp` và giải nén vào `/var/www/live-hub`; có thể cần xác thực SSH và nhập mật khẩu `sudo`.
+
 2. Trong `.env`, đặt `HOST=127.0.0.1`, `PORT=5000`, `ACCESS_PASSWORD` thành mật khẩu mạnh và `SECRET_KEY` thành giá trị riêng, ổn định. Không cần đặt `FRONTEND_URL` hoặc `FRONTEND_ORIGINS` khi Nginx phục vụ build và proxy API cùng domain. Không mở cổng `5000` ra Internet.
 3. Sao chép cấu hình vào `/etc/nginx/sites-available/live-hub.kaynt.cloud`, bật site, rồi kiểm tra và nạp lại Nginx:
 
@@ -169,13 +171,15 @@ Ghi chú: mọi người xem chung một bộ phòng (ai thêm/đóng phòng th�
 TikTokLive cần máy chủ ký Euler Stream để kết nối. Không có key thì dùng gói miễn phí, dễ bị giới hạn khi theo dõi nhiều phòng.
 Tạo key tại https://www.eulerstream.com → dán vào `SIGN_API_KEY=` trong `.env` → bấm nút **🔑 API key** trên thanh trên cùng để tải lại (không cần tắt app) → **Kết nối lại** các phòng.
 
+Nếu LiveHub không lấy được room-info trực tiếp từ TikTok, ứng dụng thử lại qua Euler Stream (`/webcast/rooms/{room_id}/room_info`) bằng header `x-api-key` và `SIGN_API_KEY`. Session cookie không được gửi tới Euler. Nếu cả hai nguồn đều lỗi, trang chi tiết room báo lỗi và hiện nút **Ngắt kết nối**; sau đó có thể bấm **Kết nối lại** thủ công.
+
 ### Kaynt Data Users (`KAYNT_KEY`)
 
 Đặt `KAYNT_KEY` và `KAYNT_API_URL=https://api.kaynt.cloud` trong `.env` trên máy chạy LiveHub. LiveHub gửi key server-side bằng header `x-api-key`; key không được trả xuống trình duyệt. Nếu API key khóa theo thiết bị, đặt `KAYNT_DEVICE_ID` đúng với thiết bị đã đăng ký.
 
 User mới được lưu một lần vào lịch sử đặc biệt (ID, unique_id, tên, lần đầu thấy); LiveHub tra quốc gia qua `/api/user-basic` và tương thích route cũ `/api/joinwatch/user-basic`. Nút **Check user** gọi `/api/check-user/api-key` (tương thích route cũ `/api/special-user-check/api-key`). Kaynt key cần quyền `user.check_user` cho chức năng check và quyền Join Watch cho tra hồ sơ/quốc gia; nếu thiếu quyền hoặc device ID không khớp, LiveHub hiển thị lỗi từ API. Sau khi đổi `.env`, khởi động lại LiveHub để nạp `KAYNT_KEY`.
 
-Khi block/gỡ block từ cửa sổ có sẵn thông tin user, LiveHub gửi trực tiếp numeric ID đó. Chỉ khi nhập `unique_id` thủ công, LiveHub mới tra numeric ID qua Euler Stream; nếu thao tác block với unique_id vừa tra bị lỗi, giao diện hỏi trước khi tra lại ID và thử lại.
+Khi block/gỡ block từ cửa sổ có sẵn thông tin user, LiveHub gửi trực tiếp numeric ID đó. Chỉ khi nhập `unique_id` thủ công, LiveHub mới tra numeric ID qua Euler Stream (`/webcast/anchors/{unique_id}/user_id`); nếu thao tác block với unique_id vừa tra bị lỗi, giao diện hỏi trước khi tra lại ID và thử lại.
 
 ### sessionid – xem live giới hạn độ tuổi
 

@@ -45,7 +45,7 @@ class SpecialModeStoreTests(unittest.TestCase):
             "id": "12345", "nickname": "Person", "unique_id": "@person",
             "category": "staff", "note": "Support",
         })
-        store.record_block("12345", "creator")
+        store.record_block("12345", "creator", {"unique_id": "@person", "nickname": "Person"})
         store.record_block("12345", "creator")
         store.record_block("12345", "second")
         store.record_unblock("12345", "CREATOR")
@@ -56,9 +56,13 @@ class SpecialModeStoreTests(unittest.TestCase):
             "category": "family", "note": "Support", "country": "",
         }])
         self.assertEqual(saved["blocked_users"], {"12345": ["second"]})
+        self.assertEqual(saved["blocked_user_details"], {
+            "12345": {"unique_id": "person", "nickname": "Person"},
+        })
 
         store.record_unblock("12345", "second")
         self.assertEqual(store.get()["blocked_users"], {})
+        self.assertEqual(store.get()["blocked_user_details"], {})
 
     def test_trusted_user_requires_numeric_id(self) -> None:
         with self.assertRaisesRegex(ValueError, "phải là số"):
@@ -74,6 +78,17 @@ class SpecialModeStoreTests(unittest.TestCase):
         users, total = store.search_user_history("person")
         self.assertEqual(total, 1)
         self.assertEqual(users[0]["id"], "12345")
+
+    def test_user_room_visits_keep_first_and_latest_join_time(self) -> None:
+        user = {"id": "12345", "unique_id": "person", "nickname": "Person"}
+        store.record_user_room_visit(user, "Creator", 1000)
+        store.record_user_room_visit(user, "creator", 1200)
+        store.record_user_room_visit(user, "second", 1100)
+
+        self.assertEqual(store.user_history("12345")["room_visits"], {
+            "creator": {"first_seen": 1000, "last_seen": 1200, "visits": 2},
+            "second": {"first_seen": 1100, "last_seen": 1100, "visits": 1},
+        })
 
     def test_user_history_saves_avatar_and_level_details_from_later_events(self) -> None:
         store.record_seen_user({"id": "12345", "unique_id": "person"})

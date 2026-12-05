@@ -187,6 +187,16 @@ function familyUserForIdentifier(identifier, knownUniqueId, trustedUsers) {
   ));
 }
 
+function blockedUsersForRoom(special, roomUid) {
+  const blockedUsers = special.blocked_users || {};
+  const blockedUserDetails = special.blocked_user_details || {};
+  return Object.entries(blockedUsers)
+    .filter(([, roomUids]) => Array.isArray(roomUids) && roomUids.some(
+      (uid) => String(uid).toLowerCase() === String(roomUid).toLowerCase(),
+    ))
+    .map(([id]) => ({ id, ...(blockedUserDetails[id] || {}) }));
+}
+
 function FamilyBlockConfirmDialog({ user, scopeLabel, onCancel, onConfirm }) {
   const [acknowledged, setAcknowledged] = useState(false);
   const name = user.nickname || `@${user.unique_id || user.id}`;
@@ -354,7 +364,7 @@ function IconButton({ icon: Icon, label, onClick, disabled, danger = false, smal
   );
 }
 
-function RoomCard({ room, active, selected, onOpen, onSelect, onViewUser }) {
+function RoomCard({ room, active, selected, blockedUsers, onOpen, onSelect, onViewUser }) {
   const recentEvents = (room.events || []).slice(-5);
 
   return (
@@ -374,7 +384,7 @@ function RoomCard({ room, active, selected, onOpen, onSelect, onViewUser }) {
         </span>
       </div>
       {room.room?.title && <p className="room-title">{room.room.title}</p>}
-      <RoomLiveFrame room={room} />
+      <RoomLiveFrame room={room} blockedUsers={blockedUsers} />
       <div className="room-metrics">
         <Metric icon={Eye} label="Đang xem" value={room.stats?.viewers} />
         <Metric icon={Heart} label="Kim cương" value={room.stats?.diamonds} />
@@ -403,11 +413,11 @@ function Metric({ icon: Icon, label, value }) {
   return <div className="metric"><Icon size={15} /><span>{label}</span><b>{formatNumber(value)}</b></div>;
 }
 
-function RoomLiveFrame({ room }) {
+function RoomLiveFrame({ room, blockedUsers }) {
   const available = room.status === "connected" && room.qualities?.length > 0;
   return (
     <div className={`overview-live-frame ${available ? "is-playing" : ""}`}>
-      {available ? <VideoPlayer room={room} compact /> : (
+      {available ? <VideoPlayer room={room} compact blockedUsers={blockedUsers} /> : (
         <>
           {room.room?.avatar && <img className="preview-cover" src={room.room.avatar} alt="" />}
           <div className="preview-overlay">
@@ -419,26 +429,46 @@ function RoomLiveFrame({ room }) {
   );
 }
 
-function VideoPlayer({ room, compact = false }) {
+function VideoPlayer({ room, compact = false, blockedUsers = [] }) {
   const videoRef = useRef(null);
   const playerPanelRef = useRef(null);
-  const [quality, setQuality] = useState("");
+  const getDefaultQuality = (availableQualities) => (
+    availableQualities.includes("hd")
+      ? "hd"
+      : availableQualities.includes("hd1")
+        ? "hd1"
+        : availableQualities[0] || ""
+  );
+  const [quality, setQuality] = useState(() => getDefaultQuality(room.qualities || []));
   const [error, setError] = useState("");
-  const [inViewport, setInViewport] = useState(false);
+  const [hasEnteredViewport, setHasEnteredViewport] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   const playbackRetries = useRef(0);
+  const [showBlockedUsers, setShowBlockedUsers] = useState(false);
   const qualities = room.qualities || [];
-  const selectedQuality = qualities.includes(quality) ? quality : qualities[qualities.length - 1] || qualities[0];
+  const selectedQuality = qualities.includes(quality) ? quality : getDefaultQuality(qualities);
+  const shouldLoad = !compact || hasEnteredViewport;
   const videoElement = <video ref={videoRef} muted playsInline controls />;
+  const handleQualityChange = (event) => {
+    playbackRetries.current = 0;
+    setError("");
+    setQuality(event.target.value);
+  };
+  const qualitySelect = (
+    <select aria-label="Chất lượng video" value={selectedQuality || ""} onChange={handleQualityChange}>
+      {qualities.map((item) => <option value={item} key={item}>{item.toUpperCase()}</option>)}
+    </select>
+  );
 
   useEffect(() => {
     const panel = playerPanelRef.current;
     if (!panel) return undefined;
     if (!("IntersectionObserver" in window)) {
-      setInViewport(true);
+      setHasEnteredViewport(true);
       return undefined;
     }
     const observer = new IntersectionObserver(([entry]) => {
-      setInViewport(entry.isIntersecting);
+      if (entry.isIntersecting) setHasEnteredViewport(true);
     }, { rootMargin: "120px", threshold: 0.01 });
     observer.observe(panel);
     return () => observer.disconnect();
@@ -446,16 +476,40 @@ function VideoPlayer({ room, compact = false }) {
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !selectedQuality || !inViewport) return undefined;
+    if (!video || !selectedQuality || !shouldLoad) return undefined;
     let player;
     let cancelled = false;
     let stallTimer;
+    let retryTimer;
     const clearStallTimer = () => {
       window.clearTimeout(stallTimer);
       stallTimer = undefined;
     };
+    const clearRetryTimer = () => {
+      window.clearTimeout(retryTimer);
+      retryTimer = undefined;
+    };
+    const retryPlayback = (message) => {
+      if (cancelled || retryTimer) return;
+      if (playbackRetries.current >= 3) {
+        setError(`${message} Hãy bấm “Tải lại video” để thử lại.`);
+        return;
+      }
+      playbackRetries.current += 1;
+      setError(`${message} Đang thử lại (${playbackRetries.current}/3)…`);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = undefined;
+        if (cancelled || !player) return;
+        player.unload();
+        player.load();
+        player.play().catch(() => {
+          if (!cancelled) setError("Không thể phát video. Hãy bấm “Tải lại video” để thử lại.");
+        });
+      }, playbackRetries.current * 1000);
+    };
     const handlePlaying = () => {
       clearStallTimer();
+      clearRetryTimer();
       playbackRetries.current = 0;
       setError("");
     };
@@ -463,24 +517,7 @@ function VideoPlayer({ room, compact = false }) {
       if (video.paused || stallTimer) return;
       stallTimer = window.setTimeout(() => {
         stallTimer = undefined;
-        const qualityIndex = qualities.indexOf(selectedQuality);
-        const lowerQuality = qualities[qualityIndex + 1];
-        if (lowerQuality) {
-          setError(`Mạng chậm, đang chuyển video xuống ${lowerQuality.toUpperCase()}…`);
-          setQuality(lowerQuality);
-          return;
-        }
-        if (playbackRetries.current >= 3) {
-          setError("Luồng video vẫn bị gián đoạn. Hãy thử tải lại hoặc chọn room khác.");
-          return;
-        }
-        playbackRetries.current += 1;
-        setError(`Luồng bị chậm, đang kết nối lại (${playbackRetries.current}/3)…`);
-        if (player) {
-          player.unload();
-          player.load();
-          player.play().catch(() => setError("Không thể kết nối lại luồng video."));
-        }
+        retryPlayback("Luồng video bị gián đoạn.");
       }, 8000);
     };
     video.addEventListener("playing", handlePlaying);
@@ -492,26 +529,34 @@ function VideoPlayer({ room, compact = false }) {
         setError("Trình duyệt không hỗ trợ phát video FLV.");
         return;
       }
-      const url = new URL(apiUrl(
-        `/ws/video/${encodeURIComponent(room.unique_id)}/${encodeURIComponent(selectedQuality)}`,
-      ), window.location.href);
-      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
       player = mpegts.createPlayer({
         type: "flv",
-        url: url.toString(),
+        url: apiUrl(
+          `/video/${encodeURIComponent(room.unique_id)}/${encodeURIComponent(selectedQuality)}.flv`,
+        ),
         isLive: true,
       }, {
-        enableStashBuffer: true,
-        stashInitialSize: 384 * 1024,
+        enableStashBuffer: false,
+        stashInitialSize: 128,
+        liveBufferLatencyChasing: true,
+        liveBufferLatencyMaxLatency: 1.5,
+        liveBufferLatencyMinRemain: 0.2,
       });
       player.attachMediaElement(video);
-      player.on(mpegts.Events.ERROR, (_type, detail) => setError(String(detail || "Không mở được video")));
+      player.on(mpegts.Events.ERROR, (_type, detail) => {
+        retryPlayback(String(detail || "Không mở được video."));
+      });
       player.load();
-      player.play().catch(() => setError("Trình duyệt chưa cho phép phát video."));
-    }).catch((err) => setError(`Không tải được trình phát video: ${err.message}`));
+      player.play().catch(() => {
+        if (!cancelled) setError("Trình duyệt chưa cho phép phát video. Hãy bấm “Tải lại video” để thử lại.");
+      });
+    }).catch((err) => {
+      if (!cancelled) setError(`Không tải được trình phát video: ${err.message}`);
+    });
     return () => {
       cancelled = true;
       clearStallTimer();
+      clearRetryTimer();
       video.removeEventListener("playing", handlePlaying);
       video.removeEventListener("waiting", handleStall);
       video.removeEventListener("stalled", handleStall);
@@ -522,23 +567,44 @@ function VideoPlayer({ room, compact = false }) {
         player.destroy();
       }
     };
-  }, [inViewport, room.unique_id, selectedQuality]);
+  }, [reloadKey, room.unique_id, selectedQuality, shouldLoad]);
 
   return (
     <section ref={playerPanelRef} className={`video-panel ${compact ? "video-panel-compact" : ""}`}>
       <div className="section-heading">
         <div><span className="eyebrow">LIVE PLAYER</span><h2>Phát trực tiếp</h2></div>
-        <select value={selectedQuality || ""} onChange={(event) => { setError(""); setQuality(event.target.value); }}>
-          {qualities.map((item) => <option value={item} key={item}>{item.toUpperCase()}</option>)}
-        </select>
+        {!compact && qualitySelect}
       </div>
       <div className="video-frame">
+        {blockedUsers.length > 0 && (
+          <div className={`video-blocked-overlay ${showBlockedUsers ? "is-open" : ""}`}>
+            <button type="button" className="video-blocked-toggle" aria-expanded={showBlockedUsers}
+              onClick={() => setShowBlockedUsers((current) => !current)}>
+              <Ban size={13} /> <span>Đã chặn</span><b>{blockedUsers.length}</b>
+            </button>
+            {showBlockedUsers && (
+              <ul aria-label="Người đã bị chặn trong room">{blockedUsers.map((user) => (
+                <li key={user.id}>{user.unique_id ? `@${user.unique_id}` : user.nickname || `ID ${user.id}`}</li>
+              ))}</ul>
+            )}
+          </div>
+        )}
+        {compact && qualities.length > 1 && (
+          <div className="video-quality-compact">{qualitySelect}</div>
+        )}
         {selectedQuality
           ? compact
             ? <div className="portrait-video">{videoElement}</div>
             : <div className="live-video-stage">{videoElement}</div>
           : <div className="video-placeholder"><Video size={26} /><span>Chưa có luồng video</span></div>}
-        {error && <div className="video-error">{error}</div>}
+        {error && <div className="video-error" role="status">
+          <span>{error}</span>
+          <button type="button" onClick={() => {
+            playbackRetries.current = 0;
+            setError("");
+            setReloadKey((current) => current + 1);
+          }}>Tải lại video</button>
+        </div>}
       </div>
     </section>
   );
@@ -618,9 +684,51 @@ function RoomDeleteDialog({ room, busy, onCancel, onConfirm }) {
   );
 }
 
+function ModerationRoomDialog({ action, rooms, selectedRoomUids, onToggle, onCancel, onConfirm }) {
+  const isBlocking = action === "block";
+  return (
+    <div className="moderation-room-backdrop" role="presentation" onMouseDown={(event) => {
+      if (event.target === event.currentTarget) onCancel();
+    }}>
+      <section className="moderation-room-dialog" role="dialog" aria-modal="true"
+        aria-labelledby="moderation-room-title">
+        <div className="moderation-room-heading">
+          <span className="room-moderation-icon"><Ban size={20} /></span>
+          <button type="button" className="room-moderation-close" aria-label="Đóng hộp thoại"
+            onClick={onCancel}><X size={17} /></button>
+        </div>
+        <span className="eyebrow">CHỌN PHẠM VI KIỂM DUYỆT</span>
+        <h2 id="moderation-room-title">{isBlocking ? "Chặn trong room nào?" : "Gỡ chặn ở room nào?"}</h2>
+        <p>Chọn một hoặc nhiều room. Thao tác sẽ chỉ áp dụng trong các room được chọn.</p>
+        <div className="moderation-room-list">
+          {rooms.map((room) => {
+            const roomUid = room.unique_id.toLowerCase();
+            return <label className="moderation-room-option" key={roomUid}>
+              <input type="checkbox" checked={selectedRoomUids.includes(roomUid)}
+                onChange={() => onToggle(roomUid)} />
+              <span><b>@{room.unique_id}</b><small>{STATUS[room.status] || room.status}</small></span>
+            </label>;
+          })}
+          {!rooms.length && <div className="empty-feed">Chưa có room nào trong LiveHub.</div>}
+        </div>
+        <div className="moderation-room-actions">
+          <button type="button" className="button button-muted" onClick={onCancel}>Hủy</button>
+          <button type="button" className={`button ${isBlocking ? "button-danger" : "button-primary"}`}
+            disabled={!selectedRoomUids.length} onClick={onConfirm}>
+            {isBlocking ? <Ban size={14} /> : <X size={14} />}
+            {isBlocking ? `Chặn trong ${selectedRoomUids.length} room` : `Gỡ chặn trong ${selectedRoomUids.length} room`}
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
 function DashboardApp() {
   const [rooms, setRooms] = useState([]);
-  const [special, setSpecial] = useState({ rooms: [], room_colors: {}, blocked_users: {}, trusted_users: [] });
+  const [special, setSpecial] = useState({
+    rooms: [], room_colors: {}, blocked_users: {}, blocked_user_details: {}, trusted_users: [],
+  });
   const [auth, setAuth] = useState({ required: false, authenticated: false, csrfToken: "" });
   const [activeRoom, setActiveRoom] = useState("");
   const [page, setPage] = useState("rooms");
@@ -648,6 +756,8 @@ function DashboardApp() {
   const [clearSessionId, setClearSessionId] = useState(false);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [familyBlockDialog, setFamilyBlockDialog] = useState(null);
+  const [pendingModeration, setPendingModeration] = useState(null);
+  const [moderationRoomSelection, setModerationRoomSelection] = useState([]);
   const [resumeQueue, setResumeQueue] = useState([]);
   const [resumeChoiceBusy, setResumeChoiceBusy] = useState(false);
   const [resumeChoiceError, setResumeChoiceError] = useState("");
@@ -697,7 +807,9 @@ function DashboardApp() {
   const mergeSnapshot = useCallback((snapshot) => {
     const nextRooms = (snapshot.rooms || []).map(roomFromSnapshot);
     setRooms(nextRooms);
-    setSpecial(snapshot.special_mode || { rooms: [], room_colors: {}, blocked_users: {}, trusted_users: [] });
+    setSpecial(snapshot.special_mode || {
+      rooms: [], room_colors: {}, blocked_users: {}, blocked_user_details: {}, trusted_users: [],
+    });
     setResumeQueue((snapshot.rooms || [])
       .filter((room) => room.status === "choose" && room.choice)
       .map((room) => ({ unique_id: room.unique_id, choice: room.choice })));
@@ -1009,10 +1121,14 @@ function DashboardApp() {
     if (action === "block"
         && !await askFamilyBlockConfirmation(userId, uniqueId, roomUid ? `@${roomUid}` : "")) return false;
     const endpoint = `/api/rooms/${encodeURIComponent(roomUid)}/${action}-user`;
-    const payload = { user_id: userId };
+    const payload = { user_id: userId, unique_id: uniqueId };
     try {
       const result = await api(endpoint, { method: "POST", body: JSON.stringify(payload) });
-      if (result.blocked_users) setSpecial((current) => ({ ...current, blocked_users: result.blocked_users }));
+      if (result.blocked_users) setSpecial((current) => ({
+        ...current,
+        blocked_users: result.blocked_users,
+        blocked_user_details: result.blocked_user_details || current.blocked_user_details,
+      }));
       notify(`${action === "block" ? "Đã chặn" : "Đã gỡ chặn"} ${uniqueId ? `@${uniqueId}` : `ID ${userId}`} trong @${roomUid}.`);
       return true;
     } catch (initialError) {
@@ -1024,9 +1140,14 @@ function DashboardApp() {
         method: "POST", body: JSON.stringify({ unique_id: uniqueId }),
       });
       const retried = await api(endpoint, {
-        method: "POST", body: JSON.stringify({ user_id: String(fresh.user_id) }),
+        method: "POST",
+        body: JSON.stringify({ user_id: String(fresh.user_id), unique_id: uniqueId }),
       });
-      if (retried.blocked_users) setSpecial((current) => ({ ...current, blocked_users: retried.blocked_users }));
+      if (retried.blocked_users) setSpecial((current) => ({
+        ...current,
+        blocked_users: retried.blocked_users,
+        blocked_user_details: retried.blocked_user_details || current.blocked_user_details,
+      }));
       notify(`Đã chặn @${uniqueId} bằng ID mới trong @${roomUid}.`);
       return true;
     }
@@ -1104,10 +1225,16 @@ function DashboardApp() {
     }
   }
 
-  async function moderateSelected(action, entered, knownUniqueId = "") {
-    if (!special.rooms.length) {
-      notify("Chọn room trước khi đồng bộ block.", true);
-      return;
+  async function moderateSelected(action, entered, knownUniqueId = "", targetRooms = null) {
+    let roomTargets = targetRooms || special.rooms;
+    if (!roomTargets.length) {
+      const availableRoomIds = new Set(rooms.map((room) => room.unique_id.toLowerCase()));
+      const blockedRooms = special.blocked_users?.[String(entered).trim()] || [];
+      setModerationRoomSelection(action === "unblock"
+        ? blockedRooms.filter((uid) => availableRoomIds.has(String(uid).toLowerCase()))
+        : []);
+      setPendingModeration({ action, entered, knownUniqueId });
+      return false;
     }
     let userId = entered.trim();
     let uniqueId = knownUniqueId;
@@ -1120,9 +1247,10 @@ function DashboardApp() {
       uniqueId = found.user?.unique_id || entered.replace(/^@/, "");
     }
     if (action === "block"
-        && !await askFamilyBlockConfirmation(userId, uniqueId, `${special.rooms.length} room đã chọn`)) return false;
+        && !await askFamilyBlockConfirmation(userId, uniqueId, `${roomTargets.length} room đã chọn`)) return false;
     let result = await api(`/api/special-mode/${action}-user`, {
-      method: "POST", body: JSON.stringify({ user_id: userId }),
+      method: "POST",
+      body: JSON.stringify({ user_id: userId, unique_id: uniqueId, rooms: roomTargets }),
     });
     const failedInitially = action === "block"
       ? (result.statuses || []).filter((status) => !status.ok) : [];
@@ -1135,6 +1263,7 @@ function DashboardApp() {
         method: "POST",
         body: JSON.stringify({
           user_id: String(fresh.user_id),
+          unique_id: uniqueId,
           rooms: failedInitially.map((status) => status.room),
         }),
       });
@@ -1149,6 +1278,18 @@ function DashboardApp() {
       : `${action === "block" ? "Đã chặn" : "Đã gỡ chặn"} trong ${result.statuses?.length || 0} room được chọn.`,
     failed.length > 0);
     return true;
+  }
+
+  async function confirmPendingModeration() {
+    if (!pendingModeration || !moderationRoomSelection.length) return;
+    const request = pendingModeration;
+    const targetRooms = moderationRoomSelection;
+    setPendingModeration(null);
+    try {
+      await moderateSelected(request.action, request.entered, request.knownUniqueId, targetRooms);
+    } catch (err) {
+      notify(err.message, true);
+    }
   }
 
   return (
@@ -1236,10 +1377,14 @@ function DashboardApp() {
               onReconnect={reconnectRooms} reconnecting={busyAction === "reconnect"} hasRooms={rooms.length > 0} />
           )}
           {!loading && page === "rooms" && selected && (
-            <RoomDetail room={selected} onModerate={moderate} onViewUser={openUserProfile}
+            <RoomDetail room={selected} blockedUsers={blockedUsersForRoom(special, selected.unique_id)}
+              onModerate={moderate} onViewUser={openUserProfile}
               onNotify={notify} onReconnect={async (roomUid) => {
                 await api(`/api/rooms/${encodeURIComponent(roomUid)}/reconnect`, { method: "POST" });
                 notify(`Đã yêu cầu kết nối lại @${roomUid}.`);
+              }} onDisconnect={async (roomUid) => {
+                 await api(`/api/rooms/${encodeURIComponent(roomUid)}/disconnect`, { method: "POST" });
+                 notify(`Đã ngắt kết nối @${roomUid}. Bấm “Kết nối lại” khi muốn thử lại.`);
               }}
               onBack={() => setActiveRoom("")}
               onRemove={() => setPendingRoomRemoval(selected)} />
@@ -1280,6 +1425,7 @@ function DashboardApp() {
                 ? <div className={`room-grid columns-${overviewColumns}`}>{filteredRooms.map((room) => (
                   <RoomCard key={room.unique_id} room={room} active={false}
                     selected={special.rooms.includes(room.unique_id.toLowerCase())}
+                    blockedUsers={blockedUsersForRoom(special, room.unique_id)}
                     onOpen={() => setActiveRoom(room.unique_id)}
                     onSelect={() => toggleSpecialRoom(room.unique_id)}
                     onViewUser={openUserProfile} />
@@ -1301,6 +1447,17 @@ function DashboardApp() {
           ? (_roomUid, action, entered, knownUniqueId) => moderateSelected(action, entered, knownUniqueId)
           : moderate}
         onTrust={trustUser} onUntrust={untrustUser} notify={notify} />}
+      {pendingModeration && <ModerationRoomDialog
+        action={pendingModeration.action}
+        rooms={rooms}
+        selectedRoomUids={moderationRoomSelection}
+        onToggle={(roomUid) => setModerationRoomSelection((current) => (
+          current.includes(roomUid)
+            ? current.filter((uid) => uid !== roomUid)
+            : [...current, roomUid]
+        ))}
+        onCancel={() => setPendingModeration(null)}
+        onConfirm={confirmPendingModeration} />}
       {pendingRoomRemoval && <RoomDeleteDialog room={pendingRoomRemoval} busy={deletingRoom}
         onCancel={() => setPendingRoomRemoval(null)} onConfirm={removePendingRoom} />}
       {resumeQueue[0] && <ResumeChoiceDialog
@@ -1392,10 +1549,11 @@ function SettingsPage({ settings, loading, error, sessionId, setSessionId, clear
   );
 }
 
-function RoomDetail({ room, onModerate, onBack, onRemove, onReconnect, onNotify, onViewUser }) {
+function RoomDetail({ room, blockedUsers, onModerate, onBack, onRemove, onReconnect, onDisconnect, onNotify, onViewUser }) {
   const [userId, setUserId] = useState("");
   const [busy, setBusy] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
   const [formError, setFormError] = useState("");
   const [moderationOpen, setModerationOpen] = useState(false);
   const events = room.events || [];
@@ -1448,13 +1606,32 @@ function RoomDetail({ room, onModerate, onBack, onRemove, onReconnect, onNotify,
     }
   }
 
+  async function disconnectRoom() {
+    setDisconnecting(true);
+    try {
+      await onDisconnect(room.unique_id);
+    } catch (error) {
+      onNotify(error.message, true);
+    } finally {
+      setDisconnecting(false);
+    }
+  }
+
   return (
     <section className="room-detail">
       <div className="detail-heading">
         <div className="detail-nav">
           <button className="back-button" type="button" onClick={onBack}><ChevronLeft size={17} /> Tổng quan</button>
           <div className="detail-nav-actions">
-            <button className="button button-muted" type="button" onClick={reconnectRoom} disabled={reconnecting}>
+            {room.status === "connected" && room.room_info_error && (
+              <button className="button button-danger" type="button" onClick={disconnectRoom}
+                disabled={disconnecting || reconnecting}>
+                {disconnecting ? <LoaderCircle size={14} className="spin" /> : <StopCircle size={14} />}
+                {disconnecting ? "Đang ngắt kết nối" : "Ngắt kết nối"}
+              </button>
+            )}
+            <button className="button button-muted" type="button" onClick={reconnectRoom}
+              disabled={reconnecting || disconnecting}>
               {reconnecting ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}
               {reconnecting ? "Đang kết nối lại" : "Kết nối lại"}
             </button>
@@ -1471,10 +1648,16 @@ function RoomDetail({ room, onModerate, onBack, onRemove, onReconnect, onNotify,
             <small>@{room.unique_id}{room.room?.title ? ` · ${room.room.title}` : ""}</small></div>
           <span className={`status-pill status-${room.status || "idle"}`}><i />{STATUS[room.status] || room.status}</span>
         </div>
+        {room.room_info_error && (
+          <div className="error-banner room-info-warning" role="alert">
+            <CircleHelp size={17} />
+            <span>{room.room_info_error} Ngắt kết nối rồi bấm “Kết nối lại” để thử lại.</span>
+          </div>
+        )}
       </div>
       <div className="live-workspace">
         <div className="live-primary-column">
-          <VideoPlayer room={room} />
+          <VideoPlayer room={room} blockedUsers={blockedUsers} />
           <div className="overview-stats detail-stats video-metrics">
             <SummaryCard icon={Eye} label="Đang xem" value={room.stats?.viewers} detail={`Đỉnh ${formatNumber(room.stats?.viewers_peak)}`} />
             <SummaryCard icon={Heart} label="Kim cương" value={room.stats?.diamonds} detail={`${formatNumber(room.stats?.gifts)} quà`} />
@@ -1882,12 +2065,15 @@ function UserProfileCard({
 
 function HistoryUserRow({ user, selectedRooms, rooms, special, historyAction, onViewUser, onToggleFamily, onModerate }) {
   const blockedRooms = special.blocked_users?.[user.id] || [];
-  const blockedCount = selectedRooms.filter((room) => blockedRooms.some(
+  const statusRooms = selectedRooms.length ? selectedRooms : rooms;
+  const blockedCount = statusRooms.filter((room) => blockedRooms.some(
     (uid) => String(uid).toLowerCase() === room.unique_id.toLowerCase(),
   )).length;
-  const fullyBlocked = selectedRooms.length > 0 && blockedCount === selectedRooms.length;
+  const fullyBlocked = statusRooms.length > 0 && blockedCount === statusRooms.length;
   const isFamily = isFamilyUser(user, special.trusted_users);
   const familyBusy = historyAction === `family:${user.id}`;
+  const roomVisits = Object.entries(user.room_visits || {})
+    .sort(([, first], [, second]) => Number(second.last_seen || 0) - Number(first.last_seen || 0));
   return <article className={`history-row ${blockedCount ? "is-blocked" : "is-unblocked"} ${isFamily ? "is-family" : ""}`}>
     <button className="history-user" type="button"
       onClick={() => onViewUser(selectedRooms[0]?.unique_id || rooms[0]?.unique_id || "", user)}>
@@ -1903,7 +2089,7 @@ function HistoryUserRow({ user, selectedRooms, rooms, special, historyAction, on
     <span className={`history-block-status ${blockedCount ? "is-blocked" : ""}`}>
       {selectedRooms.length
         ? blockedCount ? `Đã chặn ${blockedCount}/${selectedRooms.length}` : "Chưa chặn"
-        : "Chưa chọn room"}
+        : blockedCount ? `Đã chặn ${blockedCount}/${rooms.length} room` : "Chưa chặn"}
     </span>
     <span className="history-tags">
       <span className="country-tag"><CountryFlag country={user.country} />{user.country || "Chưa rõ"}</span>
@@ -1916,17 +2102,31 @@ function HistoryUserRow({ user, selectedRooms, rooms, special, historyAction, on
         {isFamily ? "Người nhà" : "Đánh dấu nhà"}
       </button>
       <button type="button" className={`button ${fullyBlocked ? "button-muted" : "button-danger"}`}
-        disabled={!selectedRooms.length || fullyBlocked || !!historyAction}
+        disabled={fullyBlocked || !!historyAction}
         onClick={() => onModerate("block", user)}>
         {historyAction === `${user.id}:block` ? <LoaderCircle className="spin" size={13} /> : <Ban size={13} />}
         Chặn
       </button>
       <button type="button" className={`button ${blockedCount ? "button-primary" : "button-muted"}`}
-        disabled={!selectedRooms.length || !blockedCount || !!historyAction}
+        disabled={!blockedCount || !!historyAction}
         onClick={() => onModerate("unblock", user)}>
         {historyAction === `${user.id}:unblock` ? <LoaderCircle className="spin" size={13} /> : <X size={13} />}
         Gỡ chặn
       </button>
+    </div>
+    <div className="history-room-visits" aria-label="Phòng đã vào và thời gian">
+      {roomVisits.length ? roomVisits.map(([roomUid, visit]) => {
+        const room = rooms.find((item) => item.unique_id.toLowerCase() === roomUid.toLowerCase());
+        const roomLabel = room?.room?.nickname || room?.nickname || `@${roomUid}`;
+        const lastSeen = Number(visit.last_seen);
+        const timeLabel = Number.isFinite(lastSeen)
+          ? new Date(lastSeen * 1000).toLocaleString("vi-VN")
+          : "Chưa rõ thời gian";
+        return <span className="history-room-visit" key={roomUid}>
+          <b>{roomLabel}</b>
+          <time>{timeLabel} · {formatNumber(visit.visits || 1)} lượt</time>
+        </span>;
+      }) : <span className="history-room-visits-empty">Chưa ghi nhận lượt vào room.</span>}
     </div>
   </article>;
 }
@@ -2029,8 +2229,7 @@ function SpecialPage({ rooms, special, history, historyTotal, historySearch, set
         {[
           { key: "live", label: "Live & hoạt động", Icon: Activity },
           { key: "rooms", label: "Phòng", Icon: Radio },
-          { key: "moderation", label: "Kiểm duyệt", Icon: Ban },
-          { key: "history", label: "Người xem", Icon: Eye },
+          { key: "history", label: "Người xem & kiểm duyệt", Icon: Eye },
         ].map(({ key, label, Icon }) => <button key={key} type="button" role="tab"
           aria-selected={activeTab === key} className={activeTab === key ? "is-active" : ""}
           onClick={() => setActiveTab(key)}><Icon size={15} />{label}</button>)}
@@ -2050,7 +2249,8 @@ function SpecialPage({ rooms, special, history, historyTotal, historySearch, set
                 <span className={`status-pill status-${room.status || "idle"}`}><i />{STATUS[room.status] || room.status}</span>
               </div>
               <div className="special-live-player">
-                {canPlay ? <VideoPlayer room={room} compact /> : (
+                {canPlay ? <VideoPlayer room={room} compact
+                  blockedUsers={blockedUsersForRoom(special, room.unique_id)} /> : (
                   <div className="video-placeholder">
                     <Video size={25} />
                     <span>{room.status === "connected" ? "Chưa có luồng video" : STATUS[room.status] || "Room chưa live"}</span>
@@ -2108,10 +2308,14 @@ function SpecialPage({ rooms, special, history, historyTotal, historySearch, set
         </div>
       </section>
       )}
-      {activeTab === "moderation" && (
+      {activeTab === "history" && (
       <section className="panel">
-        <div className="section-heading"><div><span className="eyebrow">MODERATION</span><h2>Block đồng bộ</h2></div></div>
-        <form className="manual-form" onSubmit={submit}>
+        <div className="section-heading">
+          <div><span className="eyebrow">USER HISTORY & MODERATION</span><h2>Người xem & kiểm duyệt · {formatNumber(historyTotal)}</h2></div>
+          <label className="search-box"><Search size={16} /><input value={historySearch}
+            onChange={(event) => setHistorySearch(event.target.value)} placeholder="Tìm unique_id, tên hoặc ID" /></label>
+        </div>
+        <form className="manual-form history-moderation-form" onSubmit={submit}>
           <input value={userId} onChange={(event) => setUserId(event.target.value)}
             placeholder="TikTok user ID hoặc unique_id" />
           <button type="button" className={`button ${action === "block" ? "button-danger" : "button-muted"}`}
@@ -2122,16 +2326,12 @@ function SpecialPage({ rooms, special, history, historyTotal, historySearch, set
             {busy ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />} Thực hiện
           </button>
         </form>
-        <p className="hint-text">Áp dụng lên {special.rooms.length} room đã chọn. Nhập unique_id để LiveHub tra numeric ID qua Euler Stream.</p>
-      </section>
-      )}
-      {activeTab === "history" && (
-      <section className="panel">
-        <div className="section-heading">
-          <div><span className="eyebrow">USER HISTORY</span><h2>Lịch sử người xem · {formatNumber(historyTotal)}</h2></div>
-          <label className="search-box"><Search size={16} /><input value={historySearch}
-            onChange={(event) => setHistorySearch(event.target.value)} placeholder="Tìm unique_id, tên hoặc ID" /></label>
-        </div>
+        <p className="hint-text history-moderation-hint">
+          {special.rooms.length
+            ? `Áp dụng lên ${special.rooms.length} room đã chọn.`
+            : "Chưa chọn room; khi kiểm duyệt, bạn sẽ chọn các room áp dụng."}
+          {" "}Nhập unique_id để LiveHub tra numeric ID qua Euler Stream.
+        </p>
         {historyBusy ? <div className="empty-feed">Đang tải lịch sử…</div>
           : displayHistory.length ? <Virtuoso className="history-virtualizer"
             style={{ height: "min(65vh, 680px)" }}

@@ -17,6 +17,7 @@ import time
 from collections import Counter, deque
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set
+from urllib.parse import quote
 
 import httpx
 import store
@@ -169,6 +170,60 @@ async def _fetch_room_info_for_connection(
         if cfg["problem"]:
             raise RuntimeError(f"Live giới hạn độ tuổi; sessionid chưa dùng được: {cfg['problem']}")
         return await _fetch_room_info(client, room_id, cfg, proxy, authenticated=True), True
+
+
+async def _fetch_euler_room_info(room_id: str) -> Dict[str, Any]:
+    api_key = store.effective_sign_key()
+    if not api_key:
+        raise RuntimeError("Chưa cấu hình API key Euler Stream (SIGN_API_KEY).")
+
+    url = f"https://api.eulerstream.com/webcast/rooms/{quote(room_id, safe='')}/room_info"
+    async with httpx.AsyncClient(
+        headers={"x-api-key": api_key},
+        timeout=httpx.Timeout(15.0),
+    ) as request:
+        response = await request.get(url)
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as ex:
+        raise RuntimeError("Euler Stream trả dữ liệu room-info không hợp lệ.") from ex
+    if not isinstance(payload, dict):
+        raise RuntimeError("Euler Stream trả dữ liệu room-info không hợp lệ.")
+    if payload.get("code") not in (None, 200):
+        raise RuntimeError(f"Euler Stream báo lỗi room-info (code {payload['code']}).")
+
+    candidates = [payload]
+    for key in ("room_info", "data", "room"):
+        candidate = payload.get(key)
+        if isinstance(candidate, dict):
+            candidates.append(candidate)
+            nested = candidate.get("room_info")
+            if isinstance(nested, dict):
+                candidates.append(nested)
+    for candidate in candidates:
+        if any(key in candidate for key in ("stream_url", "id", "id_str", "owner")):
+            return candidate
+    raise RuntimeError("Euler Stream không trả room-info có cấu trúc hợp lệ.")
+
+
+async def _fetch_room_info_with_fallback(
+    client: TikTokLiveClient,
+    room_id: str,
+    cfg: Dict[str, Any],
+    proxy: Any,
+) -> tuple[Dict[str, Any], bool]:
+    try:
+        return await _fetch_room_info_for_connection(client, room_id, cfg, proxy)
+    except (httpx.HTTPError, AgeRestrictedError, RuntimeError, ValueError) as direct_error:
+        try:
+            return await _fetch_euler_room_info(room_id), False
+        except (httpx.HTTPError, RuntimeError, ValueError) as euler_error:
+            raise RuntimeError(
+                "TikTok và Euler Stream đều không lấy được room-info "
+                f"(TikTok: {type(direct_error).__name__}: {direct_error}; "
+                f"Euler: {type(euler_error).__name__}: {euler_error})"
+            ) from euler_error
 
 
 def _mask(v: str) -> str:
@@ -497,6 +552,7 @@ class LiveSession:
         with self._lock:
             self.status = status
             self.message = ""
+            self.room_info_error = ""
             self.room: Dict[str, Any] = {"unique_id": self.unique_id}
             self.streams: Dict[str, Dict[str, Optional[str]]] = {}
             self.stats = _fresh_stats()
@@ -518,6 +574,7 @@ class LiveSession:
                 "unique_id": self.unique_id,
                 "status": self.status,
                 "message": self.message,
+                "room_info_error": self.room_info_error,
                 "room": self.room,
                 "qualities": list(self.streams.keys()),
                 "auto_reconnect": self.auto_reconnect,
@@ -603,6 +660,11 @@ class LiveSession:
     def _publish(self, kind: str, data: Any) -> None:
         self.hub.publish(kind, self.unique_id, data)
 
+    def _schedule_io(self, fn: Any, *args: Any) -> None:
+        runner = getattr(self.hub, "run_in_executor", None)
+        if callable(runner):
+            runner(fn, *args)
+
     def _set_status(self, status: str, message: str = "") -> None:
         with self._lock:
             self.status = status
@@ -610,7 +672,7 @@ class LiveSession:
         self._publish("status", self.meta())
         self._push("system", None, {"text": message or status})
         if status not in ("connecting", "choose"):
-            self.save_state()
+            self._schedule_io(self.save_state)
 
     def _push(self, kind: str, user: Any, extra: Dict[str, Any]) -> Dict[str, Any]:
         u = user if isinstance(user, dict) or user is None else _user(user)
@@ -622,7 +684,10 @@ class LiveSession:
             if u and u.get("id"):
                 self._track_user(u, ev)
         if u and u.get("id"):
-            store.record_seen_user(u)
+            if kind == "join":
+                self._schedule_io(store.record_user_room_visit, u, self.unique_id, ev["ts"])
+            else:
+                self._schedule_io(store.record_seen_user, u)
         self._publish("event", ev)
         if self._log_fp:
             try:
@@ -751,6 +816,8 @@ class LiveSession:
         """Kết nối phòng. Nếu phiên trước còn mới -> nối tiếp thay vì xoá hết số liệu."""
         was_waiting_for_choice = self.status == "choose" and choice in ("resume", "new")
         await self.stop(silent=True)
+        with self._lock:
+            self.room_info_error = ""
         live_checked = False
         if not was_waiting_for_choice:
             try:
@@ -833,7 +900,7 @@ class LiveSession:
         if self._log_fp:
             self._log_fp.close()
             self._log_fp = None
-        self.save_state()
+        self._schedule_io(self.save_state)
 
     async def _run(self, skip_initial_live_check: bool = False) -> None:
         uid = self.unique_id
@@ -854,8 +921,13 @@ class LiveSession:
                 fetch_live_check = should_check_live
                 should_check_live = True
                 task = await client.start(fetch_room_info=False, fetch_live_check=fetch_live_check)
-                attempts = 0
+                connected_at = time.monotonic()
                 await task
+                if self._stop_requested or self.status == "ended":
+                    return
+                if time.monotonic() - connected_at >= 60:
+                    attempts = 0
+                self.message = "WebSocket đã ngắt kết nối"
             except asyncio.CancelledError:
                 raise
             except UserOfflineError:
@@ -916,14 +988,15 @@ class LiveSession:
             room_id = str(event.room_id)
             room_info_error = ""
             try:
-                room_info, m.using_session = await _fetch_room_info_for_connection(
+                room_info, m.using_session = await _fetch_room_info_with_fallback(
                     client, room_id, session_config(), proxy
                 )
             except Exception as ex:
-                client.logger.exception("Không lấy được room-info trực tiếp từ TikTok cho @%s", event.unique_id)
+                client.logger.exception("Không lấy được room-info từ TikTok và Euler Stream cho @%s", event.unique_id)
                 room_info = None
-                room_info_error = f"Không lấy được link video từ TikTok: {str(ex)[:180]}"
+                room_info_error = str(ex)
             with m._lock:
+                m.room_info_error = room_info_error
                 m.room = _room_summary(room_info, event.unique_id)
                 m.room["room_id"] = room_id
                 m.streams = extract_streams(room_info)
@@ -937,9 +1010,9 @@ class LiveSession:
             status_message = (f"Đã vào phòng live của @{event.unique_id} id={room_id}"
                               + (" (sessionid chỉ gửi trực tiếp tới TikTok 🔐)" if m.using_session else ""))
             if room_info_error:
-                status_message += f" · {room_info_error}"
+                status_message += f" · Không lấy được room-info: {room_info_error[:180]}"
             try:
-                store.save_room_id(m.unique_id, room_id)
+                m._schedule_io(store.save_room_id, m.unique_id, room_id)
             except OSError:
                 client.logger.exception("Không lưu được room_id TikTok cho @%s", m.unique_id)
                 status_message += " (không lưu được room_id vào cấu hình)"
@@ -947,6 +1020,11 @@ class LiveSession:
         @client.on(LiveEndEvent)
         async def _on_end(_: LiveEndEvent):
             m._set_status("ended", "Phiên live đã kết thúc")
+
+        @client.on(DisconnectEvent)
+        async def _on_disconnect(_: DisconnectEvent):
+            if not m._stop_requested and m.status not in ("ended", "stopped", "offline"):
+                m._set_status("reconnecting", "WebSocket bị ngắt – đang chờ thư viện thử kết nối lại")
 
         @client.on(LivePauseEvent)
         async def _on_pause(_: LivePauseEvent):
@@ -1067,7 +1145,7 @@ class LiveSession:
     # -------------------------------------------------- sampler
     def tick(self, tick: int) -> None:
         if tick % SAVE_EVERY == 0:
-            self.save_state()
+            self._schedule_io(self.save_state)
         with self._lock:
             stats = dict(self.stats)
             tops = {"top_gifters": self._top(self.top_gifters), "live_rank": list(self.live_rank)}
@@ -1135,6 +1213,10 @@ class LiveHub:
                 q.put_nowait(msg)
             except queue.Full:
                 pass
+
+    def run_in_executor(self, fn: Any, *args: Any) -> None:
+        """Chạy I/O file không đồng bộ để không chặn websocket và các event."""
+        self.loop.run_in_executor(None, fn, *args)
 
     # -------------------------------------------------- helpers
     def _call(self, coro, timeout: float = 30):

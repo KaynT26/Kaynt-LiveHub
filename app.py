@@ -291,7 +291,7 @@ def _euler_numeric_user_id(unique_id: str) -> str:
         raise ValueError("Thiếu unique_id của user")
     try:
         response = httpx.get(
-            f"https://api.eulerstream.com/tiktok/users/{quote(unique_id, safe='')}/profile/basic",
+            f"https://api.eulerstream.com/webcast/anchors/{quote(unique_id, safe='')}/user_id",
             timeout=10.0,
         )
     except httpx.RequestError as ex:
@@ -491,11 +491,16 @@ def api_block_user(uid: str):
         if str(room_info.get("owner_id") or "") == user_id:
             raise moderation.ModError("Không thể chặn chủ phòng")
         hub._call(moderation.block_user(room_id, user_id), 30)
-        store.record_block(user_id, uid)
+        store.record_block(user_id, uid, body)
     except Exception as ex:
         app.logger.warning("Không thể chặn user %s trong phòng @%s: %s", user_id, uid, ex)
         return _err(ex)
-    return jsonify({"ok": True, "user_id": user_id, "blocked_users": store.get().get("blocked_users", {})})
+    return jsonify({
+        "ok": True,
+        "user_id": user_id,
+        "blocked_users": store.get().get("blocked_users", {}),
+        "blocked_user_details": _blocked_user_details(),
+    })
 
 
 @app.post("/api/rooms/<uid>/unblock-user")
@@ -515,7 +520,23 @@ def api_unblock_user(uid: str):
     except Exception as ex:
         app.logger.warning("Không thể gỡ chặn user %s trong phòng @%s: %s", user_id, uid, ex)
         return _err(ex)
-    return jsonify({"ok": True, "blocked_users": store.get().get("blocked_users", {})})
+    return jsonify({
+        "ok": True,
+        "blocked_users": store.get().get("blocked_users", {}),
+        "blocked_user_details": _blocked_user_details(),
+    })
+
+
+def _blocked_user_details() -> dict:
+    blocked_users = store.get_value("blocked_users", {})
+    details = store.get_value("blocked_user_details", {})
+    if not isinstance(blocked_users, dict) or not isinstance(details, dict):
+        return {}
+    return {
+        str(user_id): user_details
+        for user_id, user_details in details.items()
+        if str(user_id) in blocked_users and isinstance(user_details, dict)
+    }
 
 
 def _special_public() -> dict:
@@ -543,6 +564,7 @@ def _special_public() -> dict:
         },
         "trusted_users": store.get_value("trusted_users", []),
         "blocked_users": store.get_value("blocked_users", {}),
+        "blocked_user_details": _blocked_user_details(),
     }
 
 
@@ -730,18 +752,10 @@ def api_special_block_user():
     if not user_id.isdigit():
         return jsonify({"ok": False, "error": "Thiếu user_id"}), 400
 
-    selected = store.get().get("special_rooms", [])
-    if not selected:
-        return jsonify({"ok": False, "error": "Chưa chọn room nào trong Chế độ Đặc biệt"}), 400
-    requested_rooms = body.get("rooms")
-    if requested_rooms is not None:
-        if not isinstance(requested_rooms, list) or any(not isinstance(uid, str) for uid in requested_rooms):
-            return jsonify({"ok": False, "error": "Danh sách room cần thử lại không hợp lệ"}), 400
-        allowed = {str(uid).lower() for uid in selected}
-        requested = list(dict.fromkeys(uid.strip().lower() for uid in requested_rooms if uid.strip()))
-        if any(uid not in allowed for uid in requested):
-            return jsonify({"ok": False, "error": "Chỉ được thử lại room đã chọn trong Chế độ Đặc biệt"}), 400
-        selected = requested
+    try:
+        selected = _moderation_room_targets(body)
+    except ValueError as ex:
+        return jsonify({"ok": False, "error": str(ex)}), 400
     statuses = []
     for uid in selected:
         try:
@@ -752,7 +766,7 @@ def api_special_block_user():
             if str(room_info.get("owner_id") or "") == user_id:
                 raise moderation.ModError("Không thể chặn chủ phòng")
             hub._call(moderation.block_user(room_id, user_id), 30)
-            store.record_block(user_id, uid)
+            store.record_block(user_id, uid, body)
             statuses.append({"room": uid, "ok": True})
         except Exception as ex:
             app.logger.warning("Không thể chặn user %s trong phòng @%s: %s", user_id, uid, ex)
@@ -764,13 +778,15 @@ def api_special_block_user():
 def api_special_unblock_user():
     if not _block_allowed():
         return jsonify({"ok": False, "error": "Chỉ máy chạy app (hoặc máy WiFi khi đã đặt mật khẩu) được quản trị phòng"}), 403
-    user_id = str(_body().get("user_id") or "").strip()
+    body = _body()
+    user_id = str(body.get("user_id") or "").strip()
     if not user_id.isdigit():
         return jsonify({"ok": False, "error": "Thiếu user_id"}), 400
 
-    selected = store.get().get("special_rooms", [])
-    if not selected:
-        return jsonify({"ok": False, "error": "Chưa chọn room nào trong Chế độ Đặc biệt"}), 400
+    try:
+        selected = _moderation_room_targets(body)
+    except ValueError as ex:
+        return jsonify({"ok": False, "error": str(ex)}), 400
     statuses = []
     for uid in selected:
         try:
@@ -785,6 +801,24 @@ def api_special_unblock_user():
             app.logger.warning("Không thể gỡ chặn user %s trong phòng @%s: %s", user_id, uid, ex)
             statuses.append({"room": uid, "ok": False, "error": str(ex)})
     return jsonify({"ok": True, "statuses": statuses, **_special_public()})
+
+
+def _moderation_room_targets(body: dict) -> list[str]:
+    requested_rooms = body.get("rooms")
+    if requested_rooms is None:
+        requested_rooms = store.get().get("special_rooms", [])
+        if not requested_rooms:
+            raise ValueError("Chưa chọn room nào. Hãy chọn room để kiểm duyệt.")
+    if not isinstance(requested_rooms, list) or any(not isinstance(uid, str) for uid in requested_rooms):
+        raise ValueError("Danh sách room cần kiểm duyệt không hợp lệ.")
+    selected = list(dict.fromkeys(uid.strip().lower() for uid in requested_rooms if uid.strip()))
+    if not selected:
+        raise ValueError("Chưa chọn room nào để kiểm duyệt.")
+    allowed = {str(uid).strip().lower() for uid in hub.room_names()}
+    unknown = [uid for uid in selected if uid not in allowed]
+    if unknown:
+        raise ValueError("Room không còn trong danh sách: " + ", ".join(unknown))
+    return selected
 
 
 @app.post("/api/config/reload")

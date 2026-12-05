@@ -62,6 +62,7 @@ class SpecialModeRouteTests(unittest.TestCase):
 
         with (
             patch.object(web, "_block_allowed", return_value=True),
+            patch.object(web.hub, "room_names", return_value={"alpha", "beta", "gamma"}),
             patch.object(web.hub, "room_ids", side_effect=lambda uid: {"room_id": room_ids[uid]}) as get_room,
             patch.object(web.hub, "_call", side_effect=run_block) as run_call,
             patch.object(web.moderation, "block_user", new=lambda room_id, user_id: (room_id, user_id)),
@@ -76,15 +77,49 @@ class SpecialModeRouteTests(unittest.TestCase):
         self.assertEqual(run_call.call_count, 3)
         self.assertEqual(store.get()["blocked_users"], {"98765": ["alpha", "gamma"]})
 
+    def test_room_block_returns_persisted_user_details(self) -> None:
+        with (
+            patch.object(web, "_block_allowed", return_value=True),
+            patch.object(web.hub, "room_ids", return_value={"room_id": "room-a"}),
+            patch.object(web.hub, "_call"),
+            patch.object(web.moderation, "block_user", new=lambda *_args: None),
+        ):
+            response = self.client.post(
+                "/api/rooms/alpha/block-user",
+                json={"user_id": "98765", "unique_id": "@person"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["blocked_user_details"], {
+            "98765": {"unique_id": "person"},
+        })
+
+    def test_explicit_block_room_works_without_special_selection(self) -> None:
+        with (
+            patch.object(web, "_block_allowed", return_value=True),
+            patch.object(web.hub, "room_names", return_value={"alpha"}),
+            patch.object(web.hub, "room_ids", return_value={"room_id": "room-a"}),
+            patch.object(web.hub, "_call"),
+            patch.object(web.moderation, "block_user", new=lambda *_args: None),
+        ):
+            response = self.client.post(
+                "/api/special-mode/block-user",
+                json={"user_id": "98765", "rooms": ["alpha"]},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["statuses"], [{"room": "alpha", "ok": True}])
+
     def test_block_uses_provided_id_even_when_unique_id_has_a_saved_id(self) -> None:
         store.set_special_rooms(["alpha"])
         store.record_seen_user({"id": "45678", "unique_id": "person"})
 
         with (
             patch.object(web, "_block_allowed", return_value=True),
+            patch.object(web.hub, "room_names", return_value={"alpha"}),
             patch.object(web.hub, "room_ids", return_value={"room_id": "room-a"}),
             patch.object(web.hub, "_call") as run_call,
-            patch.object(web.moderation, "block_user", side_effect=lambda room_id, user_id: (room_id, user_id)),
+            patch.object(web.moderation, "block_user", new=lambda room_id, user_id: (room_id, user_id)),
         ):
             response = self.client.post(
                 "/api/special-mode/block-user",
@@ -103,7 +138,7 @@ class SpecialModeRouteTests(unittest.TestCase):
         response_data.is_error = False
         response_data.json.return_value = {
             "code": 200,
-            "user": {"unique_id": "person", "extra_info": {"numeric_user_id": "67890"}},
+            "numeric_user_id": "67890",
         }
 
         with patch.object(web.httpx, "get", return_value=response_data) as euler:
@@ -114,7 +149,7 @@ class SpecialModeRouteTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["user_id"], "67890")
-        self.assertEqual(euler.call_args.args[0], "https://api.eulerstream.com/tiktok/users/person/profile/basic")
+        self.assertEqual(euler.call_args.args[0], "https://api.eulerstream.com/webcast/anchors/person/user_id")
         self.assertEqual(euler.call_args.kwargs["timeout"], 10.0)
         self.assertIsNone(store.user_history("12345"))
         self.assertEqual(store.user_history("67890")["country"], "VN")
@@ -124,11 +159,7 @@ class SpecialModeRouteTests(unittest.TestCase):
         response_data.is_error = False
         response_data.json.return_value = {
             "code": 200,
-            "message": "Successfully retrieved user.",
-            "user": {
-                "unique_id": "person",
-                "extra_info": {"numeric_user_id": "67890"},
-            },
+            "numeric_user_id": "67890",
         }
 
         with patch.object(web.httpx, "get", return_value=response_data) as euler:
@@ -137,6 +168,7 @@ class SpecialModeRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["user_id"], "67890")
         euler.assert_called_once()
+        self.assertEqual(euler.call_args.args[0], "https://api.eulerstream.com/webcast/anchors/person/user_id")
         self.assertEqual(store.user_history("67890")["unique_id"], "person")
 
     def test_unblock_sync_targets_selected_rooms_and_clears_successful_records(self) -> None:
@@ -151,6 +183,7 @@ class SpecialModeRouteTests(unittest.TestCase):
 
         with (
             patch.object(web, "_block_allowed", return_value=True),
+            patch.object(web.hub, "room_names", return_value={"alpha", "beta"}),
             patch.object(web.hub, "room_ids", side_effect=lambda uid: {"room_id": room_ids[uid]}) as get_room,
             patch.object(web.hub, "_call", side_effect=run_unblock) as run_call,
             patch.object(web.moderation, "unblock_user", new=lambda room_id, user_id: (room_id, user_id)),

@@ -28,6 +28,7 @@ DEFAULTS: Dict[str, Any] = {
     "trusted_users": [],
     "user_history": {},
     "blocked_users": {},
+    "blocked_user_details": {},
     "session": {"sessionid": "", "target_idc": "", "mode": "auto"},
     "sign_api_key": "",
     "access_password": "",
@@ -252,6 +253,38 @@ def record_seen_user(user: Dict[str, Any]) -> bool:
         return True
 
 
+def record_user_room_visit(user: Dict[str, Any], room_uid: str, timestamp: float) -> None:
+    user_id = str(user.get("id") or "").strip()[:80]
+    normalized_room_uid = str(room_uid or "").strip().lstrip("@").lower()[:80]
+    if not user_id or not normalized_room_uid:
+        return
+    try:
+        visit_time = float(timestamp)
+    except (TypeError, ValueError):
+        visit_time = time.time()
+    record_seen_user(user)
+
+    def fn(d: Dict[str, Any]) -> None:
+        history = d.setdefault("user_history", {})
+        user_entry = history.get(user_id)
+        if not isinstance(user_entry, dict):
+            return
+        visits = user_entry.setdefault("room_visits", {})
+        room_visit = visits.get(normalized_room_uid)
+        if not isinstance(room_visit, dict):
+            visits[normalized_room_uid] = {
+                "first_seen": visit_time,
+                "last_seen": visit_time,
+                "visits": 1,
+            }
+            return
+        room_visit["first_seen"] = min(float(room_visit.get("first_seen") or visit_time), visit_time)
+        room_visit["last_seen"] = max(float(room_visit.get("last_seen") or visit_time), visit_time)
+        room_visit["visits"] = int(room_visit.get("visits") or 0) + 1
+
+    update(fn)
+
+
 def update_seen_user(user_id: str, values: Dict[str, Any]) -> Dict[str, Any]:
     user_id = str(user_id or "").strip()[:80]
     if not user_id:
@@ -372,12 +405,19 @@ def search_user_history(
     return users[offset:offset + limit], len(users)
 
 
-def record_block(user_id: str, room_uid: str) -> None:
+def record_block(user_id: str, room_uid: str, user_details: Dict[str, Any] | None = None) -> None:
     def fn(d: Dict[str, Any]) -> None:
         blocked = d.setdefault("blocked_users", {})
         rooms_for_user = blocked.setdefault(user_id, [])
         if room_uid not in rooms_for_user:
             rooms_for_user.append(room_uid)
+        details = {
+            key: str((user_details or {}).get(key) or "").strip().lstrip("@")[:80]
+            for key in ("unique_id", "nickname")
+        }
+        details = {key: value for key, value in details.items() if value}
+        if details:
+            d.setdefault("blocked_user_details", {}).setdefault(user_id, {}).update(details)
     update(fn)
 
 
@@ -388,6 +428,7 @@ def record_unblock(user_id: str, room_uid: str) -> None:
         rooms_for_user[:] = [uid for uid in rooms_for_user if str(uid).lower() != room_uid.lower()]
         if not rooms_for_user:
             blocked.pop(user_id, None)
+            d.setdefault("blocked_user_details", {}).pop(user_id, None)
     update(fn)
 
 
